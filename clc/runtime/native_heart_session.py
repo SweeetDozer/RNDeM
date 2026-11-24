@@ -87,6 +87,7 @@ class NativeHeartSession:
         admission_limits: AdmissionLimits | None = None,
         exploration_config=None,
         exploration_authorization=None,
+        exploration_body_port=None,
     ) -> None:
         self.heart = Heart(max_ticks=max_ticks, initial_tick=initial_tick)
         if components.world.current_tick != initial_tick:
@@ -106,12 +107,16 @@ class NativeHeartSession:
         from clc.actuation.synthetic_exploration import SyntheticExplorationPolicy
         if exploration_authorization is not None and exploration_config is None:
             raise ValueError("exploration authorization requires explicit config")
+        if exploration_body_port is not None and exploration_config is None:
+            raise ValueError("body exploration binding requires explicit config")
         if exploration_config is not None:
             from scenarios.support.synthetic_closed_loop_visual_world import SyntheticClosedLoopVisualWorld
-            if not isinstance(components.world, SyntheticClosedLoopVisualWorld):
+            if (not isinstance(components.world, SyntheticClosedLoopVisualWorld)
+                    and exploration_body_port is None):
                 raise ValueError("exploration supports only SyntheticClosedLoopVisualWorld")
         self.exploration = (SyntheticExplorationPolicy(
             exploration_config, exploration_authorization, self.session_id, components.world,
+            body_port=exploration_body_port,
         ) if exploration_config is not None else None)
         self.records: list[NativeHeartTick] = []
         self.diagnostic = "ready"

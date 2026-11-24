@@ -131,6 +131,49 @@ class ExploratoryExecutionReceipt:
     result_status: str | None = None
 
 
+@dataclass(frozen=True)
+class OwnedBodyExplorationBinding:
+    """Explicit experiment-only capability for one numeric body port.
+
+    The caller exclusively owns the world for the session. This declaration
+    does not authorize actions or persistence; the existing gates still do.
+    No strong world reference, sensor callback or body physics enters policy.
+    """
+
+    world_ref: weakref.ReferenceType
+    sensory_shape: tuple[int, int]
+    legal_commands: tuple[tuple[float, float], ...]
+
+    @classmethod
+    def bind(cls, world, *, sensory_shape, legal_commands):
+        shape = tuple(sensory_shape)
+        if (len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape)
+                or math.prod(shape) > 4096):
+            raise ValueError('body sensory shape must be bounded rank two')
+        # Reuse the actual actuator-code validator, not a body-specific policy.
+        commands = tuple(legal_commands)
+        SyntheticExplorationConfig('owned-body-contract', commands)
+        if len(set(commands)) != len(commands):
+            raise ValueError('body legal commands must be distinct')
+        if (type(getattr(world, 'current_tick', None)) is not int or world.current_tick < 0
+                or any(not callable(getattr(world, name, None)) for name in
+                       ('snapshot', 'apply_actuator_signal', 'advance_idle'))):
+            raise ValueError('incompatible owned body lifecycle')
+        return cls(weakref.ref(world), shape, commands)
+
+    def supports(self, world, commands):
+        return (world is self.world_ref()
+                and type(getattr(world, 'current_tick', None)) is int
+                and world.current_tick >= 0
+                and all(command in self.legal_commands for command in commands))
+
+    def accepts_context(self, context):
+        return (isinstance(context, NFPWindow)
+                and context.topology.shape == self.sensory_shape
+                and all(f.origin is PatternOrigin.EXTERNAL_SENSORY
+                        and f.modality is PatternModality.VISUAL for f in context.frames))
+
+
 class SyntheticExplorationPolicy:
     """Session-owned finite round robin; never sees hidden state or effects.
 
@@ -138,7 +181,7 @@ class SyntheticExplorationPolicy:
     at most 64 scalar diagnostics, no session/world/callback references retained.
     """
 
-    def __init__(self, config, authorization, session_id, world=None):
+    def __init__(self, config, authorization, session_id, world=None, *, body_port=None):
         if not isinstance(config, SyntheticExplorationConfig):
             raise TypeError('explicit exploration config required')
         if authorization is not None and not isinstance(authorization, SyntheticExplorationAuthorization):
@@ -147,8 +190,12 @@ class SyntheticExplorationPolicy:
         if authorization is not None and authorization.configuration_id != config.configuration_id:
             raise ValueError('authorization configuration mismatch')
         from scenarios.support.synthetic_closed_loop_visual_world import SyntheticClosedLoopVisualWorld
-        if not isinstance(world, SyntheticClosedLoopVisualWorld):
+        if body_port is not None and (not isinstance(body_port, OwnedBodyExplorationBinding)
+                                     or not body_port.supports(world, config.commands)):
+            raise ValueError('incompatible owned body exploration binding')
+        if not isinstance(world, SyntheticClosedLoopVisualWorld) and body_port is None:
             raise ValueError('exploration requires an owned synthetic world')
+        self._body_port = body_port
         self._world_ref = weakref.ref(world)
         self._context_ref = None
         self.config = config
@@ -177,6 +224,8 @@ class SyntheticExplorationPolicy:
                 or len(context.frames) > 8
                 or any(len(f.values) > 4096 for f in context.frames)):
             return None
+        if self._body_port is not None and not self._body_port.accepts_context(context):
+            return None
         _identity(context.window_id)
         if self._entries and self._entries[-1].intent.context_tick >= tick:
             return None
@@ -196,7 +245,10 @@ class SyntheticExplorationPolicy:
             return False
         entry = self._entries[index]
         valid = (not self._blocked and self._awaiting is None and self.authorization is not None
-                 and isinstance(world, SyntheticClosedLoopVisualWorld) and world is self._world_ref()
+                 and (isinstance(world, SyntheticClosedLoopVisualWorld) if self._body_port is None
+                      else self._body_port.supports(world, (intent.command,))
+                      and self._body_port.accepts_context(context))
+                 and world is self._world_ref()
                  and self._context_ref is not None and context is self._context_ref()
                  and context is not None and context.window_id == intent.context_window_id
                  and context.end_tick == intent.context_tick == world.current_tick
