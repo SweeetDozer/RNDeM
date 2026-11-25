@@ -147,134 +147,26 @@ def _digest(transition):
                                      separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
-class BoundedNativeAcquisition:
-    """One sealed evidence set, one proposal/request and at most one CREATE call.
+class _OwnedFactualSourceValidation:
+    """Shared original payload/source binding; callers own their separate lifecycle.
 
-    All dependencies must remain exclusively owned and unmodified by callers.
-    Limits stop admission permanently; dedup keys are never evicted. Diagnostics
-    are returned, not accumulated. Candidate count <= evidence budget; proposal,
-    request, writer response and reconciliation each have capacity one.
+    Extraction preserves acquisition ordering/statuses. No source validity is
+    inferred from a retained historical envelope or from an occurrence ID alone.
     """
 
-    def __init__(self, session: NativeDeliverySession, *, isolated_root: Path,
-                 writer: NFPExpSMCreateWriter, limits: AcquisitionLimits = AcquisitionLimits()):
-        if not isinstance(session, NativeDeliverySession):
-            raise TypeError('requires owned-world NativeDeliverySession')
-        if not isinstance(limits, AcquisitionLimits):
-            raise TypeError('limits must be AcquisitionLimits')
-        self._session_ref = weakref.ref(session)
-        if not all(_bounded_identity(v) for v in (session.session_id, session.delivery.VISUAL_SOURCE)):
-            raise ValueError('session scope exceeds metadata budget')
-        self._session_id = session.session_id
-        self._source_id = session.delivery.VISUAL_SOURCE
-        self._last_admission_tick = 0
-        c = session.components
-        # Immutable path values only; no components, bound methods or callbacks.
-        self._dependency_paths = tuple(Path(path) for path in (
-            c.retriever.store_path, c.activation.expsm_path,
-            c.activation.pattern_registry.manifest_path,
-            c.context_manager.memory.pattern_registry.manifest_path,
-            c.coordinator.mode_action_guard.pattern_registry.manifest_path,
-        ))
-        self._root = Path(isolated_root).resolve()
-        # A deliberately narrow local experiment contract, never a production root.
-        temporary = Path(tempfile.gettempdir()).resolve()
-        if self._root == temporary or not self._root.is_relative_to(temporary):
-            raise ValueError('isolated root must be a dedicated temporary subdirectory')
-        self._writer_ref = weakref.ref(writer)
-        self._check_paths(writer)
-        self.limits = limits
-        self._deadline = time.monotonic() + limits.max_seconds
-        self._inputs = 0
-        self._reservations: dict[str, OccurrenceReservation] = {}
-        self._envelopes: dict[str, AcquisitionEnvelope] = {}
-        self.stop_diagnostic: AcquisitionStop | None = None
-        self._grouper = ExperienceEvidenceGrouper(ExperienceGroupingConfig(1., 1., 1., 2))
-        self.state = 'admitting'
-        self.proposal = None
-        self.request = None
-        self.create_result = None
-        self.readback = None
-        self.attempted = False
-
-    @property
-    def _writer(self):
-        """Borrow for diagnostic/fault-injection callers; never cache the result."""
-        return self._writer_ref()
-
-    def _check_paths(self, writer):
-        paths = (writer.transaction.store_path, writer.transaction.resolved_store_path,
-                 writer.transaction.lock_path, *self._dependency_paths)
-        if any(not Path(p).resolve().is_relative_to(self._root) for p in paths):
-            raise ValueError('all store/registry paths must be isolated')
-        if not writer.memory_mutation_policy.memory_is_temporary:
-            raise ValueError('writer must explicitly declare temporary memory')
-
-    @property
-    def envelopes(self):
-        return tuple(self._envelopes.values())
-
-    @property
-    def candidates(self):
-        return self._grouper.candidates
-
-    @property
-    def reservations(self):
-        return tuple(self._reservations.values())
-
-    @property
-    def stop_reason(self):
-        return self.stop_diagnostic.reason if self.stop_diagnostic is not None else None
-
-    def _stop(self, reason, *, occurrence=None, digest=None, error=None):
-        if self.stop_diagnostic is None:
-            # Fixed categories: do not retain arbitrary exception messages,
-            # exception objects or traceback graphs.
-            category = None
-            if error is not None:
-                category = next((kind.__name__ for kind in (MemoryError, OSError, ValueError,
-                                TypeError, RuntimeError, KeyboardInterrupt, SystemExit)
-                                if isinstance(error, kind)), 'external_exception')
-            self.stop_diagnostic = AcquisitionStop(reason, occurrence, digest, category)
-            self.state = reason
-        return self.state
-
-    def _live(self):
-        if self.stop_diagnostic is not None:
-            return False
-        if time.monotonic() >= self._deadline:
-            self._stop('stopped_lifetime')
-            return False
-        return True
-
-    def admit(self, transition) -> AdmissionResult:
-        if not self._live() or self.state != 'admitting':
-            return AdmissionResult(self.state)
-        if self._inputs >= self.limits.inputs:
-            self._stop('stopped_input_budget')
-            return AdmissionResult(self.state)
-        self._inputs += 1
-        # Borrow the source for this call only. Cached IDs never authenticate a
-        # new occurrence after the actual source session has disappeared.
-        session = self._session_ref()
-        if session is None:
-            self._stop('stopped_session_unavailable')
-            return AdmissionResult(self.state)
-        # Check a seen occurrence before source validation: a changed digest is a
-        # terminal conflict even when the altered transition would fail binding.
+    def _payload_status(self, transition):
         if not isinstance(transition, RecentCausalTransition):
-            return AdmissionResult('invalid_transition')
+            return 'invalid_transition'
         # Check IDs before digest/asdict can copy subclass-owned nested state.
         if any(type(v) is not str for v in (
                 transition.transition_id, transition.execution_occurrence_id)):
-            return AdmissionResult('exploratory_authorization_mismatch')
+            return 'exploratory_authorization_mismatch'
         frames = (*transition.before_sensory_window.frames, transition.action_frame,
                   *transition.after_sensory_window.frames)
         if (len(transition.before_sensory_window.frames) != 1
                 or len(transition.after_sensory_window.frames) != 1
                 or any(len(frame.values) > self.limits.max_values for frame in frames)):
-            self._stop('stopped_payload_budget')
-            return AdmissionResult(self.state)
+            return 'stopped_payload_budget'
         refs = (transition.transition_id, transition.execution_occurrence_id or '',
                 transition.before_sensory_window.provenance_ref, transition.before_sensory_window.debug_name,
                 transition.after_sensory_window.provenance_ref, transition.after_sensory_window.debug_name,
@@ -286,79 +178,8 @@ class BoundedNativeAcquisition:
                 or not _integers_fit(transition.action_tick, transition.observation_tick)
                 or any(len(f.topology.shape) > MAX_TOPOLOGY_RANK
                        or not _integers_fit(*f.topology.shape, f.active_tick) for f in frames)):
-            self._stop('stopped_payload_budget')
-            return AdmissionResult(self.state)
-        digest = _digest(transition)
-        occurrence = transition.execution_occurrence_id
-        previous = self._reservations.get(occurrence)
-        if previous is not None:
-            if previous.evidence_digest != digest:
-                self._stop('stopped_occurrence_conflict', occurrence=occurrence, digest=digest)
-                return AdmissionResult(self.state)
-            return AdmissionResult('duplicate', self._envelopes[occurrence])
-        if len(self._reservations) >= self.limits.evidence:
-            self._stop('stopped_evidence_budget')
-            return AdmissionResult(self.state)
-        binding = self._binding(transition, session)
-        if isinstance(binding, str):
-            return AdmissionResult(binding)
-        execution = next(r.execution for r in session.records if r.tick == transition.action_tick)
-        try:
-            exploratory = self._exploratory_binding(execution, transition, session)
-        except BaseException as error:
-            self._stop('stopped_provenance_error', occurrence=occurrence, digest=digest, error=error)
-            raise
-        if isinstance(exploratory, str):
-            return AdmissionResult(exploratory)
-        projection = ExecutionProvenance(
-            execution.status, execution.source_experience_id, occurrence,
-            transition.action_frame.frame_id, transition.action_tick,
-            execution.actuator_signal.signal_id, execution.actuator_signal.source_frame_ref,
-            execution.pending_transition.transition_id,
-            execution.target_core.source_proposal_id if execution.target_core is not None else None,
-            execution.target_core.created_at_world if execution.target_core is not None else None,
-        )
-        self._reservations[occurrence] = OccurrenceReservation(occurrence, digest)
-        try:
-            evidence = ExperienceEvidenceFactory.build(transition)
-        except BaseException as error:
-            self._stop('stopped_factory_error', occurrence=occurrence, digest=digest, error=error)
-            raise
-        if (evidence.context_window is not transition.before_sensory_window
-                or evidence.action_frame is not transition.action_frame
-                or evidence.source_transition_id != transition.transition_id
-                or evidence.action_tick != transition.action_tick
-                or evidence.observation_tick != transition.observation_tick):
-            self._stop('stopped_factory_binding', occurrence=occurrence, digest=digest)
-            return AdmissionResult(self.state)
-        effect = evidence.observed_effect
-        if (not _texts_fit(evidence.evidence_id, evidence.source_transition_id,
-                           effect.effect_id, effect.source_transition_id,
-                           effect.before_endpoint_ref, effect.after_endpoint_ref)
-                or len(effect.delta_values) > self.limits.max_values
-                or len(effect.topology.shape) > MAX_TOPOLOGY_RANK
-                or not _integers_fit(*effect.topology.shape, effect.action_tick, effect.observation_tick)):
-            self._stop('stopped_metadata_budget', occurrence=occurrence, digest=digest)
-            return AdmissionResult(self.state)
-        if any(e.evidence_id == evidence.evidence_id for e in self.envelopes):
-            self._stop('stopped_evidence_identity_collision')
-            return AdmissionResult(self.state)
-        envelope = AcquisitionEnvelope(
-            self._session_id, self._source_id,
-            occurrence, transition.transition_id, transition.before_sensory_window.window_id,
-            transition.action_frame.frame_id, transition.after_sensory_window.window_id,
-            tuple(e.delivery_event_id for e in binding), transition.action_tick,
-            transition.observation_tick, digest, evidence.evidence_id, evidence, transition,
-            projection, binding, exploratory,
-        )
-        try:
-            grouped = self._grouper.observe(evidence)
-            self._envelopes[occurrence] = envelope
-            self._last_admission_tick = max(self._last_admission_tick, session.heart.tick)
-        except BaseException as error:
-            self._stop('stopped_grouper_error', occurrence=occurrence, digest=digest, error=error)
-            raise
-        return AdmissionResult('admitted', envelope, grouped.candidate_id)
+            return 'stopped_payload_budget'
+        return None
 
     def _binding(self, t, s):
         c = s.components
@@ -512,6 +333,200 @@ class BoundedNativeAcquisition:
                 and len(e.payload.shape) == 2 and len(e.payload.values) <= self.limits.max_values
                 and e.source_timestamp is None)
 
+
+class BoundedNativeAcquisition(_OwnedFactualSourceValidation):
+    """One sealed evidence set, one proposal/request and at most one CREATE call.
+
+    All dependencies must remain exclusively owned and unmodified by callers.
+    Limits stop admission permanently; dedup keys are never evicted. Diagnostics
+    are returned, not accumulated. Candidate count <= evidence budget; proposal,
+    request, writer response and reconciliation each have capacity one.
+    """
+
+    def __init__(self, session: NativeDeliverySession, *, isolated_root: Path,
+                 writer: NFPExpSMCreateWriter, limits: AcquisitionLimits = AcquisitionLimits()):
+        if not isinstance(session, NativeDeliverySession):
+            raise TypeError('requires owned-world NativeDeliverySession')
+        if not isinstance(limits, AcquisitionLimits):
+            raise TypeError('limits must be AcquisitionLimits')
+        self._session_ref = weakref.ref(session)
+        if not all(_bounded_identity(v) for v in (session.session_id, session.delivery.VISUAL_SOURCE)):
+            raise ValueError('session scope exceeds metadata budget')
+        self._session_id = session.session_id
+        self._source_id = session.delivery.VISUAL_SOURCE
+        self._last_admission_tick = 0
+        c = session.components
+        # Immutable path values only; no components, bound methods or callbacks.
+        self._dependency_paths = tuple(Path(path) for path in (
+            c.retriever.store_path, c.activation.expsm_path,
+            c.activation.pattern_registry.manifest_path,
+            c.context_manager.memory.pattern_registry.manifest_path,
+            c.coordinator.mode_action_guard.pattern_registry.manifest_path,
+        ))
+        self._root = Path(isolated_root).resolve()
+        # A deliberately narrow local experiment contract, never a production root.
+        temporary = Path(tempfile.gettempdir()).resolve()
+        if self._root == temporary or not self._root.is_relative_to(temporary):
+            raise ValueError('isolated root must be a dedicated temporary subdirectory')
+        self._writer_ref = weakref.ref(writer)
+        self._check_paths(writer)
+        self.limits = limits
+        self._deadline = time.monotonic() + limits.max_seconds
+        self._inputs = 0
+        self._reservations: dict[str, OccurrenceReservation] = {}
+        self._envelopes: dict[str, AcquisitionEnvelope] = {}
+        self.stop_diagnostic: AcquisitionStop | None = None
+        self._grouper = ExperienceEvidenceGrouper(ExperienceGroupingConfig(1., 1., 1., 2))
+        self.state = 'admitting'
+        self.proposal = None
+        self.request = None
+        self.create_result = None
+        self.readback = None
+        self.attempted = False
+
+    @property
+    def _writer(self):
+        """Borrow for diagnostic/fault-injection callers; never cache the result."""
+        return self._writer_ref()
+
+    def _check_paths(self, writer):
+        paths = (writer.transaction.store_path, writer.transaction.resolved_store_path,
+                 writer.transaction.lock_path, *self._dependency_paths)
+        if any(not Path(p).resolve().is_relative_to(self._root) for p in paths):
+            raise ValueError('all store/registry paths must be isolated')
+        if not writer.memory_mutation_policy.memory_is_temporary:
+            raise ValueError('writer must explicitly declare temporary memory')
+
+    @property
+    def envelopes(self):
+        return tuple(self._envelopes.values())
+
+    @property
+    def candidates(self):
+        return self._grouper.candidates
+
+    @property
+    def reservations(self):
+        return tuple(self._reservations.values())
+
+    @property
+    def stop_reason(self):
+        return self.stop_diagnostic.reason if self.stop_diagnostic is not None else None
+
+    def _stop(self, reason, *, occurrence=None, digest=None, error=None):
+        if self.stop_diagnostic is None:
+            # Fixed categories: do not retain arbitrary exception messages,
+            # exception objects or traceback graphs.
+            category = None
+            if error is not None:
+                category = next((kind.__name__ for kind in (MemoryError, OSError, ValueError,
+                                TypeError, RuntimeError, KeyboardInterrupt, SystemExit)
+                                if isinstance(error, kind)), 'external_exception')
+            self.stop_diagnostic = AcquisitionStop(reason, occurrence, digest, category)
+            self.state = reason
+        return self.state
+
+    def _live(self):
+        if self.stop_diagnostic is not None:
+            return False
+        if time.monotonic() >= self._deadline:
+            self._stop('stopped_lifetime')
+            return False
+        return True
+
+    def admit(self, transition) -> AdmissionResult:
+        if not self._live() or self.state != 'admitting':
+            return AdmissionResult(self.state)
+        if self._inputs >= self.limits.inputs:
+            self._stop('stopped_input_budget')
+            return AdmissionResult(self.state)
+        self._inputs += 1
+        # Borrow the source for this call only. Cached IDs never authenticate a
+        # new occurrence after the actual source session has disappeared.
+        session = self._session_ref()
+        if session is None:
+            self._stop('stopped_session_unavailable')
+            return AdmissionResult(self.state)
+        # Check a seen occurrence before source validation: a changed digest is a
+        # terminal conflict even when the altered transition would fail binding.
+        payload_status = self._payload_status(transition)
+        if payload_status is not None:
+            if payload_status.startswith('stopped_'):
+                self._stop(payload_status)
+                return AdmissionResult(self.state)
+            return AdmissionResult(payload_status)
+        digest = _digest(transition)
+        occurrence = transition.execution_occurrence_id
+        previous = self._reservations.get(occurrence)
+        if previous is not None:
+            if previous.evidence_digest != digest:
+                self._stop('stopped_occurrence_conflict', occurrence=occurrence, digest=digest)
+                return AdmissionResult(self.state)
+            return AdmissionResult('duplicate', self._envelopes[occurrence])
+        if len(self._reservations) >= self.limits.evidence:
+            self._stop('stopped_evidence_budget')
+            return AdmissionResult(self.state)
+        binding = self._binding(transition, session)
+        if isinstance(binding, str):
+            return AdmissionResult(binding)
+        execution = next(r.execution for r in session.records if r.tick == transition.action_tick)
+        try:
+            exploratory = self._exploratory_binding(execution, transition, session)
+        except BaseException as error:
+            self._stop('stopped_provenance_error', occurrence=occurrence, digest=digest, error=error)
+            raise
+        if isinstance(exploratory, str):
+            return AdmissionResult(exploratory)
+        projection = ExecutionProvenance(
+            execution.status, execution.source_experience_id, occurrence,
+            transition.action_frame.frame_id, transition.action_tick,
+            execution.actuator_signal.signal_id, execution.actuator_signal.source_frame_ref,
+            execution.pending_transition.transition_id,
+            execution.target_core.source_proposal_id if execution.target_core is not None else None,
+            execution.target_core.created_at_world if execution.target_core is not None else None,
+        )
+        self._reservations[occurrence] = OccurrenceReservation(occurrence, digest)
+        try:
+            evidence = ExperienceEvidenceFactory.build(transition)
+        except BaseException as error:
+            self._stop('stopped_factory_error', occurrence=occurrence, digest=digest, error=error)
+            raise
+        if (evidence.context_window is not transition.before_sensory_window
+                or evidence.action_frame is not transition.action_frame
+                or evidence.source_transition_id != transition.transition_id
+                or evidence.action_tick != transition.action_tick
+                or evidence.observation_tick != transition.observation_tick):
+            self._stop('stopped_factory_binding', occurrence=occurrence, digest=digest)
+            return AdmissionResult(self.state)
+        effect = evidence.observed_effect
+        if (not _texts_fit(evidence.evidence_id, evidence.source_transition_id,
+                           effect.effect_id, effect.source_transition_id,
+                           effect.before_endpoint_ref, effect.after_endpoint_ref)
+                or len(effect.delta_values) > self.limits.max_values
+                or len(effect.topology.shape) > MAX_TOPOLOGY_RANK
+                or not _integers_fit(*effect.topology.shape, effect.action_tick, effect.observation_tick)):
+            self._stop('stopped_metadata_budget', occurrence=occurrence, digest=digest)
+            return AdmissionResult(self.state)
+        if any(e.evidence_id == evidence.evidence_id for e in self.envelopes):
+            self._stop('stopped_evidence_identity_collision')
+            return AdmissionResult(self.state)
+        envelope = AcquisitionEnvelope(
+            self._session_id, self._source_id,
+            occurrence, transition.transition_id, transition.before_sensory_window.window_id,
+            transition.action_frame.frame_id, transition.after_sensory_window.window_id,
+            tuple(e.delivery_event_id for e in binding), transition.action_tick,
+            transition.observation_tick, digest, evidence.evidence_id, evidence, transition,
+            projection, binding, exploratory,
+        )
+        try:
+            grouped = self._grouper.observe(evidence)
+            self._envelopes[occurrence] = envelope
+            self._last_admission_tick = max(self._last_admission_tick, session.heart.tick)
+        except BaseException as error:
+            self._stop('stopped_grouper_error', occurrence=occurrence, digest=digest, error=error)
+            raise
+        return AdmissionResult('admitted', envelope, grouped.candidate_id)
+
     def seal(self):
         if self._live() and self.state == 'admitting':
             self.state = 'sealed'
@@ -602,3 +617,180 @@ class BoundedNativeAcquisition:
             if self.readback.status is ExpSMRecoveryStatus.UNRESOLVED_OR_STORE_INVALID:
                 self._stop('stopped_unresolved')
         return result
+
+
+@dataclass(frozen=True)
+class FactualRetentionLimits:
+    """Explicit experiment limits; no change to ordinary ShortMemory callers."""
+
+    capacity: int = 8
+    max_age_ticks: int = 48
+    dedup_entries: int = 32
+    capture_calls: int = 64
+    max_values: int = 4096
+
+    def __post_init__(self):
+        for value in vars(self).values():
+            if type(value) is not int or not 0 < value < 2**64:
+                raise ValueError('positive bounded integer factual limits required')
+        if not self.capacity <= self.dedup_entries <= 64 or self.capture_calls > 128:
+            raise ValueError('capacity <= dedup <= 64 and capture calls <= 128 required')
+        if self.max_values > 4096:
+            raise ValueError('factual payload limit cannot exceed native4096')
+
+
+@dataclass(frozen=True)
+class HistoricalFactualReadout:
+    """Immutable past facts, NOT a live source/admission/execution capability.
+
+    Existing envelopes contain frozen raw values and provenance, not a session,
+    writer or world reference. Their presence does not certify applicability.
+    """
+
+    observations: tuple[AcquisitionEnvelope, ...]
+    current_tick: int
+    scope: str = 'HISTORICAL_FACTS_ONLY_NO_OPERATIONAL_AUTHORITY'
+
+
+@dataclass(frozen=True)
+class FactualCaptureResult:
+    status: str
+    execution_occurrence_id: str | None = None
+
+
+class BoundedNativeFactualHandoff(_OwnedFactualSourceValidation):
+    """Opt-in same-session genuine-fact capture into existing ShortMemory.
+
+    Explicit trusted synchronous experiment owner grants capture_authorized;
+    reader may obtain only historical immutable facts. No runtime hook, source
+    restart, operational admission, writer, grouping or selector is provided.
+    Source is borrowed weakly only during capture. A separate ShortMemory owns
+    up to capacity raw transitions; bounded matching provenance expires/evicts
+    with them. Non-evicting occurrence/digest keys last only for this handoff.
+    Calls after source STOP/release cannot capture, but historical readout may
+    continue on a monotonic caller-owned retention clock until finite expiry.
+    """
+
+    def __init__(self, session: NativeDeliverySession, *, capture_authorized: bool = False,
+                 limits: FactualRetentionLimits = FactualRetentionLimits()):
+        from clc.context.short_memory import ShortMemory
+        if not isinstance(session, NativeDeliverySession):
+            raise TypeError('requires exclusively owned NativeDeliverySession')
+        if type(capture_authorized) is not bool or not isinstance(limits, FactualRetentionLimits):
+            raise TypeError('explicit bool authorization and typed limits required')
+        if not all(_bounded_identity(v) for v in (session.session_id, session.delivery.VISUAL_SOURCE)):
+            raise ValueError('bounded session/source identity required')
+        self._session_ref = weakref.ref(session)
+        self._session_id = session.session_id
+        self._source_id = session.delivery.VISUAL_SOURCE
+        self._authorized = capture_authorized
+        self.limits = limits
+        self._retention = ShortMemory(limits.capacity, limits.max_age_ticks)
+        self._provenance: dict[str, AcquisitionEnvelope] = {}
+        self._seen: dict[str, str] = {}
+        self._calls = 0
+        self._tick = 0
+        self._last_capture_observation_tick = -1
+        self._capture_stop: str | None = None
+
+    @property
+    def capture_stop_reason(self):
+        return self._capture_stop
+
+    @property
+    def dedup_count(self):
+        return len(self._seen)
+
+    @property
+    def capture_call_count(self):
+        return self._calls
+
+    def _stop(self, reason, **unused):
+        if self._capture_stop is None:
+            self._capture_stop = reason
+        return self._capture_stop
+
+    def close_capture(self):
+        """Irreversibly close capture; no loss of still-retained historical facts."""
+        return self._stop('capture_closed')
+
+    def _prune(self, tick):
+        self._retention.prune(tick)
+        keep = {t.execution_occurrence_id for t in self._retention.snapshot()}
+        self._provenance = {k: v for k, v in self._provenance.items() if k in keep}
+        self._tick = tick
+
+    def capture(self, transition: RecentCausalTransition) -> FactualCaptureResult:
+        """Validate live original source first; historical readout cannot re-admit."""
+        if not self._authorized:
+            return FactualCaptureResult('capture_disabled')
+        if self._capture_stop is not None:
+            return FactualCaptureResult(self._capture_stop)
+        if self._calls >= self.limits.capture_calls:
+            return FactualCaptureResult(self._stop('stopped_capture_budget'))
+        self._calls += 1
+        session = self._session_ref()
+        if session is None:
+            return FactualCaptureResult(self._stop('source_unavailable'))
+        from clc.runtime.heart import HeartState
+        if session.heart.state is HeartState.STOPPED:
+            return FactualCaptureResult(self._stop('source_closed'))
+        status = self._payload_status(transition)
+        if status is not None:
+            return FactualCaptureResult(status)
+        binding = self._binding(transition, session)
+        if isinstance(binding, str):
+            return FactualCaptureResult(binding)
+        execution = next(r.execution for r in session.records if r.tick == transition.action_tick)
+        exploratory = self._exploratory_binding(execution, transition, session)
+        if isinstance(exploratory, str):
+            return FactualCaptureResult(exploratory)
+        occurrence = transition.execution_occurrence_id
+        content = _digest(transition)
+        previous = self._seen.get(occurrence)
+        if previous is not None:
+            if previous != content:
+                return FactualCaptureResult(self._stop('stopped_occurrence_conflict'), occurrence)
+            return FactualCaptureResult('duplicate', occurrence)
+        if len(self._seen) >= self.limits.dedup_entries:
+            return FactualCaptureResult(self._stop('stopped_dedup_budget'), occurrence)
+        # Same boundary as native remember/prune: latest completed pulse, not
+        # the next Heart tick after physical advancement has already returned.
+        tick = session.records[-1].tick
+        if tick < self._tick or transition.observation_tick < self._last_capture_observation_tick:
+            return FactualCaptureResult('nonchronological_transition', occurrence)
+        evidence = ExperienceEvidenceFactory.build(transition)
+        projection = ExecutionProvenance(
+            execution.status, execution.source_experience_id, occurrence,
+            transition.action_frame.frame_id, transition.action_tick,
+            execution.actuator_signal.signal_id, execution.actuator_signal.source_frame_ref,
+            execution.pending_transition.transition_id,
+            execution.target_core.source_proposal_id if execution.target_core is not None else None,
+            execution.target_core.created_at_world if execution.target_core is not None else None,
+        )
+        envelope = AcquisitionEnvelope(
+            self._session_id, self._source_id, occurrence, transition.transition_id,
+            transition.before_sensory_window.window_id, transition.action_frame.frame_id,
+            transition.after_sensory_window.window_id, tuple(e.delivery_event_id for e in binding),
+            transition.action_tick, transition.observation_tick, content, evidence.evidence_id,
+            evidence, transition, projection, binding, exploratory,
+        )
+        self._retention.remember(transition, current_tick=tick)
+        self._seen[occurrence] = content
+        self._last_capture_observation_tick = transition.observation_tick
+        self._provenance[occurrence] = envelope
+        self._prune(tick)
+        return FactualCaptureResult('captured_fact', occurrence)
+
+    def readout(self, *, current_tick: int) -> HistoricalFactualReadout:
+        """Monotonic bounded historical read; never reopens the source lifecycle."""
+        if not _integers_fit(current_tick) or current_tick is None:
+            raise ValueError('bounded nonnegative retention tick required')
+        session = self._session_ref()
+        if session is not None and current_tick > session.heart.tick:
+            raise ValueError('readout cannot advance beyond live source time')
+        self._prune(current_tick)
+        return HistoricalFactualReadout(
+            tuple(self._provenance[t.execution_occurrence_id] for t in self._retention.snapshot()),
+            current_tick,
+        )
