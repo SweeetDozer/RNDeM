@@ -70,8 +70,13 @@ class ExpSMActivationModule:
             for match in matches[:MAX_ACTIVATIONS_PER_TICK]
         ]
 
-    def activate_native(self, candidates):
-        """Apply the existing operational formula/top-N to typed native candidates."""
+    def activate_native(self, candidates, *, experimental_pre_budget_transform=None):
+        """Apply native eligibility/formula, optional score-only transform, then top-N.
+
+        The explicit experimental callback sees only already eligible packets.
+        It must preserve their number, order and all content except activation.
+        None retains the original numerical and ordering behavior.
+        """
         from clc.expsm.nfp_operational_retrieval import (
             ActivatedNFPExpSMCandidate,
             NFPExpSMRetrievalCandidate,
@@ -109,6 +114,23 @@ class ExpSMActivationModule:
                     target_core=candidate.target_core,
                 )
             )
+        if experimental_pre_budget_transform is not None:
+            import math
+            from dataclasses import replace
+
+            transformed = experimental_pre_budget_transform(tuple(activated))
+            if not isinstance(transformed, tuple) or len(transformed) != len(activated):
+                raise ValueError("pre-budget transform must preserve the eligible packet tuple")
+            for original, updated in zip(activated, transformed):
+                if not isinstance(updated, ActivatedNFPExpSMCandidate):
+                    raise TypeError("pre-budget transform must return activated native packets")
+                if (type(updated.activation) not in (int, float)
+                        or not math.isfinite(updated.activation)
+                        or not 0.0 <= updated.activation <= 1.0):
+                    raise ValueError("transformed activation must be finite and in [0, 1]")
+                if replace(original, activation=updated.activation) != updated:
+                    raise ValueError("pre-budget transform may change only activation, in place")
+            activated = list(transformed)
         activated.sort(key=lambda item: item.activation, reverse=True)
         return tuple(activated[:MAX_ACTIVATIONS_PER_TICK])
 
