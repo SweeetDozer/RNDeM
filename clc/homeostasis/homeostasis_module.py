@@ -26,6 +26,7 @@ class HomeostasisModule:
 
     def __init__(self, id_gen: IdGenerator, pattern_registry: PatternRegistry) -> None:
         self.id_gen = id_gen
+        self._pattern_registry = pattern_registry
         self.update_kind = pattern_registry.id("homeostasis_update")
         self.patterns = {
             "tension_relief": pattern_registry.id("homeostasis_tension_relief"),
@@ -47,6 +48,45 @@ class HomeostasisModule:
             "failed": pattern_registry.id("outcome_failed"),
         }
         self._last_tick = 0
+        self._last_body_energy_tick = -1
+
+    def run_body_energy(self, tick: int, signal, *, enabled: bool = False) -> list[ContextOperation]:
+        """Experimental distinct variable, consumed without changing ToneState.
+
+        Explicit composition only. The existing bounded pressure envelope is
+        applied to the measured deficit; no action, reward or need receipt is
+        produced. A one-tick TTL requires fresh observations for continuation.
+        """
+        if not enabled or signal is None:
+            return []
+        from clc.homeostasis.experimental_body_energy import BodyEnergySignal, CRITERION
+        if not isinstance(signal, BodyEnergySignal):
+            raise TypeError("BodyEnergySignal required")
+        if signal.source.active_tick != tick:
+            raise ValueError("body signal must be current")
+        if tick <= self._last_body_energy_tick:
+            raise ValueError("body energy consumption must be strictly chronological")
+        self._last_body_energy_tick = tick
+        # Same .35/.8 envelope as ordinary homeostatic pressure, distinct input.
+        activation = round(max(0.35, min(0.8, signal.deficit.values[0])), 3)
+        pattern = self.id_gen.next("body_energy_pressure")
+        return [ContextOperation(
+            self.id_gen.next("op"), OperationMarker.NEUROMODULATION_UPDATE,
+            tick, self.module_name, None, {
+                "update_id": pattern,
+                "experimental_body_criterion": CRITERION,
+                "source_frame_id": signal.source.frame_id,
+                "body_signal_frame_id": signal.deficit.frame_id,
+                "body_deficit": signal.deficit.values[0],
+                "homeostasis_patterns": [self._body_energy_pressure_id()],
+                "activation": activation, "ttl": 1,
+            },
+        )]
+
+    def _body_energy_pressure_id(self) -> str:
+        # Lazy registration preserves default manifest bytes/pattern numbering.
+        from clc.homeostasis.experimental_body_energy import PRESSURE_NAME
+        return self._pattern_registry.id(PRESSURE_NAME)
 
     def run(
         self,
