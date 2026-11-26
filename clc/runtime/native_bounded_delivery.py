@@ -14,8 +14,9 @@ from uuid import uuid4
 
 from clc.patterns import NFPFrame
 from clc.runtime.heart import HeartState
-from clc.runtime.native_heart_session import NativeHeartComponents, NativeHeartSession
-from clc.transduction import VisualFieldSnapshot
+from clc.runtime.native_heart_session import NativeHeartComponents, NativeHeartSession, NativeHeartTick
+from clc.patterns import NFPWindow
+from clc.transduction import VisualFieldSnapshot, VisualFieldTransducer
 
 
 class Port(str, Enum):
@@ -244,18 +245,236 @@ class NativeDeliverySession(NativeHeartSession):
                  ingress: Callable[[int, BoundedNativeDelivery], None] | None = None,
                  sample_enabled: Callable[[int], bool] | None = None,
                  initial_tick: int = 0, exploration_config=None,
-                 exploration_authorization=None, exploration_body_port=None):
+                 exploration_authorization=None, exploration_body_port=None,
+                 fulfillment_owner=None, fulfillment_staging=False):
+        if type(fulfillment_staging) is not bool:
+            raise TypeError('explicit staging boolean required')
+        if fulfillment_staging and (fulfillment_owner is not None or exploration_config is not None
+                                    or exploration_authorization is not None or exploration_body_port is not None):
+            raise ValueError('staging starts without fulfillment or bootstrap authority')
         if components.context_manager.pending_causal_transition is not None:
             raise ValueError('cannot bind an execution started outside this delivery session')
+        if (fulfillment_owner is not None or fulfillment_staging) and (ingress is not None or limits.journal_capacity < 8):
+            raise ValueError('fulfillment requires exclusive ingress and eight journal slots')
         super().__init__(components, max_ticks=max_ticks, initial_tick=initial_tick,
                          sensor=self._sample_and_dispatch,
                          exploration_config=exploration_config,
                          exploration_authorization=exploration_authorization,
-                         exploration_body_port=exploration_body_port)
+                         exploration_body_port=exploration_body_port,
+                         fulfillment_owner=fulfillment_owner)
         self.delivery = BoundedNativeDelivery(self.session_id, limits)
         self.ingress = ingress
         self.sample_enabled = sample_enabled
         self._delivered_visual: DeliveryEvent | None = None
+        self._fulfillment_observing = False
+        self.fulfillment_provenance = None
+        self._fulfillment_staging = fulfillment_staging
+        self._staged_request = None
+        self._staged_request_registered_at = None
+        self._trusted_staged_assessment = None
+        self._operational_grant_owner = None
+        self._staged_event = None
+
+    def stage_fulfillment_observation(self):
+        """Admit one owned observation without a pulse, action or world advance.
+
+        The returned window is sensory data only; it grants no authority and
+        does not establish an epistemic request or its evidence provenance.
+        """
+        manager = self.components.context_manager
+        tick = self.heart.tick
+        if (not self._fulfillment_staging or self.heart.state is not HeartState.READY
+                or self._staged_observation is not None or self._staged_event is not None
+                or self.records or self._inside_pulse or self._in_flight or self._unresolved
+                or manager.current_external_sensory_window is not None
+                or manager.pending_causal_transition is not None
+                or self.components.world.current_tick != tick or self.heart.max_ticks < 2):
+            raise ValueError('fulfillment staging boundary unavailable')
+        self.start()
+        try:
+            self._delivered_visual = None
+            snapshot = self._sample_and_dispatch(tick)
+            event = self._delivered_visual
+            if (not self.heart.admission_open or snapshot is None or event is None
+                    or event.port is not Port.SENSORY or snapshot.active_tick != tick
+                    or snapshot.snapshot_id in self._seen_snapshots
+                    or self.components.world.current_tick != tick):
+                raise RuntimeError('staged_observation_unavailable')
+            frame = VisualFieldTransducer().transduce(snapshot, frame_id=f'{self.session_id}:visual:{tick}')
+            window = NFPWindow(f'{self.session_id}:window:{tick}', (frame,))
+            if manager.observe_external_sensory_window(window) is not None:
+                raise RuntimeError('staging_cannot_complete_pending')
+            self._seen_snapshots.add(snapshot.snapshot_id)
+            self.delivery._trace(event, 'native_admitted', window.window_id)
+            self._staged_observation = window
+            self._staged_event = event
+            self.heart.pause()
+            return window
+        except BaseException:
+            self.time_adapter.block()
+            self.heart.stop('fulfillment_staging_failed; no_retry')
+            raise
+
+    def staged_request_provenance(self):
+        """Identity to bind an externally assessed request to this exact stage."""
+        if self._staged_observation is None or self._staged_event is None:
+            raise ValueError('no staged observation')
+        return f'staged:{self.session_id}:{self._staged_observation.window_id}:{self.heart.tick}'
+
+    def register_staged_request(self, request):
+        """Register, without authorizing, the exact externally assessed request.
+
+        Assessment and source-certificate truth are the trusted external
+        experiment owner's responsibility, not validated by this method.
+        """
+        import time
+        from clc.actuation.epistemic_fulfillment import EpistemicRequest
+        window = self._staged_observation
+        if (not self._fulfillment_staging or self.heart.state is not HeartState.PAUSED
+                or self._staged_request is not None or window is None
+                or type(request) is not EpistemicRequest
+                or request.provenance != self.staged_request_provenance()
+                or request.context_values != window.frames[0].values
+                or request.expires_at <= time.monotonic()
+                or window.end_tick != self.heart.tick
+                or self._staged_event is None or self._staged_event.admission_tick != self.heart.tick
+                or self.components.context_manager.current_external_sensory_window is not window
+                or self.components.world.current_tick != self.heart.tick
+                or self.components.context_manager.pending_causal_transition is not None
+                or self._unresolved):
+            raise ValueError('staged request invalid')
+        self._staged_request = request
+        self._staged_request_registered_at = time.monotonic()
+
+    def _register_trusted_staged_request(self, assessment, request):
+        """Register only the exact result of an owned assessment, never metadata."""
+        from clc.experience.trusted_staged_assessment import TrustedStagedAssessment
+        if (type(assessment) is not TrustedStagedAssessment
+                or not assessment._valid_for(self, request, registering=True)):
+            raise ValueError('trusted assessment binding invalid')
+        self.register_staged_request(request)
+        self._trusted_staged_assessment = assessment
+
+    def is_trusted_staged_request(self, request):
+        """Revalidate exact origin and current applicability; confers no authority."""
+        from clc.experience.trusted_staged_assessment import TrustedStagedAssessment
+        assessment = self._trusted_staged_assessment
+        return (type(assessment) is TrustedStagedAssessment
+                and self._staged_request is request
+                and assessment._valid_for(self, request, registering=False))
+
+    def attach_staged_fulfillment(self, owner, *, body_port=None):
+        """Attach one later grant for the exact registered request; no action."""
+        import time
+        from clc.actuation.epistemic_fulfillment import ExperimentalFulfillmentOwner, FulfillmentPolicy
+        window = self._staged_observation
+        if (not self._fulfillment_staging or self.heart.state is not HeartState.PAUSED
+                or self.fulfillment_owner is not None or window is None or self._staged_request is None
+                or type(owner) is not ExperimentalFulfillmentOwner or owner.grant is None
+                or owner.grant.request is not self._staged_request or owner._policy is not None
+                or owner._issued_at is None or owner._issued_at < self._staged_request_registered_at
+                or owner.cancelled or owner.terminal or owner.spent or not owner.lease or owner._lease is None
+                or time.monotonic() >= owner.grant.request.expires_at
+                or owner.assessment is None or owner.assessment is not owner._issued_assessment
+                or owner.assessment.grant is not owner.grant
+                or owner.assessment.session_id != self.session_id
+                or owner.assessment.tick != self.heart.tick
+                or owner.assessment.context_values != window.frames[0].values
+                or time.monotonic() >= owner.assessment.expires_at
+                or not all(x is True for x in (owner.assessment.relevant, owner.assessment.applicable,
+                                                owner.assessment.protective, owner.assessment.operational,
+                                                owner.relevant, owner.applicable, owner.protective, owner.operational))
+                or window.end_tick != self.heart.tick
+                or self._staged_event is None or self._staged_event.admission_tick != self.heart.tick
+                or self.components.world.current_tick != self.heart.tick
+                or self.components.context_manager.current_external_sensory_window is not window
+                or self.components.context_manager.pending_causal_transition is not None or self._unresolved):
+            raise ValueError('staged fulfillment attachment denied')
+        policy = FulfillmentPolicy(owner, self, body_port)
+        self.exploration = policy
+        self.fulfillment_owner = owner
+        self._fulfillment_staging = False
+        self.heart.resume()
+
+    def _complete_fulfillment_observation(self):
+        """Terminal owned T+1 sampling without another Heart/world advancement."""
+        from clc.actuation.epistemic_fulfillment import FulfillmentObservationProvenance
+        owner = self.fulfillment_owner
+        manager = self.components.context_manager
+        tick = self.heart.tick
+        pending = manager.pending_causal_transition
+        if (self._fulfillment_observing or self._inside_pulse or self._in_flight
+                or not self.heart.admission_open or self.time_adapter.blocked
+                or self.components.world.current_tick != tick or owner is None
+                or owner.outcome != 'confirmed_pending' or not owner.terminal
+                or pending is None or pending.expected_observation_tick != tick
+                or pending.execution_occurrence_id != owner.occurrence_id
+                or owner.occurrence_id not in self._unresolved):
+            self.time_adapter.block()
+            self.heart.stop('fulfillment_observation_boundary_invalid; no_retry')
+            raise RuntimeError('fulfillment_observation_boundary_invalid')
+        self._fulfillment_observing = True
+        try:
+            self._delivered_visual = None
+            snapshot = self._sample_and_dispatch(tick)
+            event = self._delivered_visual
+            if (not self.heart.admission_open or snapshot is None or event is None
+                    or snapshot.active_tick != tick or snapshot.snapshot_id in self._seen_snapshots
+                    or event.port is not Port.CONSEQUENCE
+                    or event.execution_occurrence_id != owner.occurrence_id):
+                raise RuntimeError('fulfillment_observation_unavailable')
+            frame = VisualFieldTransducer().transduce(snapshot, frame_id=f'{self.session_id}:visual:{tick}')
+            observation = NFPWindow(f'{self.session_id}:window:{tick}', (frame,))
+            recent = manager.observe_external_sensory_window(observation)
+            if recent is None or recent.execution_occurrence_id != owner.occurrence_id:
+                raise RuntimeError('fulfillment_observation_mismatch')
+            self._seen_snapshots.add(snapshot.snapshot_id)
+            self.components.short_memory.remember(recent, current_tick=tick)
+            self._unresolved.remove(recent.execution_occurrence_id)
+            self.exploration.observe(recent)
+            record = NativeHeartTick(tick, observation, recent, None, None, 'none',
+                                     'fulfillment_observation_delivered', ())
+            self.records.append(record)
+            self.delivery._trace(event, 'native_admitted', observation.window_id)
+            self.delivery._trace(event, 'causal_observed', recent.transition_id)
+            execution = next((r.execution for r in self.records
+                              if r.tick == recent.action_tick and r.execution is not None), None)
+            before_events = [j.event for j in self.delivery.journal
+                if j.stage == 'native_admitted' and j.detail == recent.before_sensory_window.window_id
+                and j.event is not None]
+            if (execution is None or execution.execution_occurrence_id != owner.occurrence_id
+                    or execution.action_frame is not recent.action_frame
+                    or execution.before_context_at_T is not recent.before_sensory_window
+                    or execution.pending_transition is not pending
+                    or execution.exploratory_intent is None
+                    or self.exploration._grant is not owner.grant
+                    or execution.exploratory_intent.authorization_id != owner.grant.grant_id
+                    or len(before_events) != 1
+                    or before_events[0].session_id != self.session_id
+                    or before_events[0].source_id != self.delivery.VISUAL_SOURCE
+                    or before_events[0].admission_tick != recent.action_tick
+                    or VisualFieldTransducer().transduce(before_events[0].payload,
+                        frame_id=recent.before_sensory_window.frames[0].frame_id)
+                       != recent.before_sensory_window.frames[0]):
+                raise RuntimeError('fulfillment_provenance_mismatch')
+            self.fulfillment_provenance = FulfillmentObservationProvenance(
+                owner.grant.request.request_id, owner.grant.grant_id,
+                execution.exploratory_intent.intent_id, self.session_id, owner.occurrence_id,
+                recent.action_frame.frame_id, recent.before_sensory_window.window_id,
+                observation.window_id, recent.transition_id, before_events[0].delivery_event_id,
+                event.delivery_event_id, tick)
+            self.diagnostic = 'fulfillment_observation_delivered'
+            # Keep the source alive and clocks aligned for the existing factual
+            # handoff, which refuses capture after STOP. No further pulse is
+            # allowed; the owner explicitly stops after capture/admission.
+            self.heart.pause()
+            return record
+        except BaseException:
+            self.time_adapter.block()
+            self.heart.stop('fulfillment_observation_failed; no_retry')
+            raise
+        finally:
+            self._fulfillment_observing = False
 
     def _sample_and_dispatch(self, tick):
         d = self.delivery
@@ -311,14 +530,37 @@ class NativeDeliverySession(NativeHeartSession):
                 self.delivery.close()
         return result
 
+    def resume(self):
+        if self._fulfillment_staging or self.fulfillment_provenance is not None:
+            raise ValueError('fulfillment observation boundary is terminal')
+        return super().resume()
+
     def step(self):
         try:
+            if self._fulfillment_staging:
+                raise ValueError('fulfillment staging has no execution authority')
+            if self.fulfillment_provenance is not None:
+                return None
+            if (self.fulfillment_owner is not None and self.fulfillment_owner.terminal
+                    and self.fulfillment_owner.outcome == 'confirmed_pending'):
+                return self._complete_fulfillment_observation()
             return super().step()
         finally:
             if self.heart.state is HeartState.STOPPED:
                 self.delivery.close()
 
     def run(self, **pacing):
+        if self._fulfillment_staging:
+            raise ValueError('fulfillment staging has no execution authority')
+        if self.fulfillment_owner is not None:
+            if self.fulfillment_provenance is not None:
+                return tuple(self.records)
+            if pacing:
+                raise ValueError('fulfillment requires explicit unpaced boundaries')
+            self.start()
+            while self.heart.state is HeartState.RUNNING:
+                self.step()
+            return tuple(self.records)
         try:
             return super().run(**pacing)
         finally:

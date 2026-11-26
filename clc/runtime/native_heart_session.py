@@ -88,6 +88,7 @@ class NativeHeartSession:
         exploration_config=None,
         exploration_authorization=None,
         exploration_body_port=None,
+        fulfillment_owner=None,
     ) -> None:
         self.heart = Heart(max_ticks=max_ticks, initial_tick=initial_tick)
         if components.world.current_tick != initial_tick:
@@ -107,7 +108,7 @@ class NativeHeartSession:
         from clc.actuation.synthetic_exploration import SyntheticExplorationPolicy
         if exploration_authorization is not None and exploration_config is None:
             raise ValueError("exploration authorization requires explicit config")
-        if exploration_body_port is not None and exploration_config is None:
+        if exploration_body_port is not None and exploration_config is None and fulfillment_owner is None:
             raise ValueError("body exploration binding requires explicit config")
         if exploration_config is not None:
             from scenarios.support.synthetic_closed_loop_visual_world import SyntheticClosedLoopVisualWorld
@@ -118,12 +119,19 @@ class NativeHeartSession:
             exploration_config, exploration_authorization, self.session_id, components.world,
             body_port=exploration_body_port,
         ) if exploration_config is not None else None)
+        if fulfillment_owner is not None:
+            if exploration_config is not None or exploration_authorization is not None:
+                raise ValueError('fulfillment and bootstrap exploration are distinct')
+            from clc.actuation.epistemic_fulfillment import FulfillmentPolicy
+            self.exploration = FulfillmentPolicy(fulfillment_owner, self, exploration_body_port)
+        self.fulfillment_owner = fulfillment_owner
         self.records: list[NativeHeartTick] = []
         self.diagnostic = "ready"
         self._seen_snapshots: set[int] = set()
         self._unresolved: set[str] = set()
         self._in_flight = False
         self._inside_pulse = False
+        self._staged_observation = None
 
     def submit_internal_comparison(self, left: NFPWindow, right: NFPWindow) -> WorkSnapshot:
         if self._admission is not None and not self._dar_dispatching:
@@ -277,7 +285,18 @@ class NativeHeartSession:
         self.diagnostic = "opening_tick"
         try:
             self.time_adapter.open(tick)
-            snapshot = self.sensor(tick) if self.sensor else None
+            staged = self._staged_observation
+            if staged is not None:
+                if (self.fulfillment_owner is None or staged.end_tick != tick
+                        or manager.current_external_sensory_window is not staged
+                        or c.world.current_tick != tick or manager.pending_causal_transition is not None
+                        or self._unresolved):
+                    raise RuntimeError('staged_fulfillment_context_invalid')
+                observation = staged
+                self._staged_observation = None
+                snapshot = None
+            else:
+                snapshot = self.sensor(tick) if self.sensor else None
             if snapshot is not None:
                 if snapshot.active_tick != tick or snapshot.snapshot_id in self._seen_snapshots:
                     raise ValueError("sensor tick/identity is not fresh; evidence is never relabelled")
@@ -298,6 +317,14 @@ class NativeHeartSession:
             if self._internal_work is not None and self.heart.admission_open:
                 self._internal_work.advance(tick)
             self.diagnostic = "no_new_input"
+            if self.fulfillment_owner is not None and (observation is None or not self.heart.admission_open):
+                self.time_adapter.block()
+                self.heart.stop('fulfillment_unavailable_or_cancelled; no_idle')
+                self.records.append(NativeHeartTick(
+                    tick, observation, recent, expired, None, advancement,
+                    'fulfillment_unavailable_or_cancelled', echo_matches,
+                ))
+                return
             # No query on an old present. Pending is resolved/expired before admission.
             if observation is not None and self.heart.admission_open:
                 retrieval = c.retriever.retrieve(NFPExpSMRetrievalQuery(observation), c.retrieval_config)
@@ -305,7 +332,30 @@ class NativeHeartSession:
                 selected = c.selector.select_native(activated)
                 self.diagnostic = "no_native_match" if not retrieval.candidates else "selection_none"
                 exploratory = None
-                if (selected is None and not retrieval.candidates
+                if self.fulfillment_owner is not None:
+                    if retrieval.status not in (NFPExpSMRetrievalStatus.OK,
+                                                NFPExpSMRetrievalStatus.NO_COMPARABLE_RECORDS):
+                        self.time_adapter.block()
+                        self.heart.stop('fulfillment_retrieval_invalid; no_idle')
+                        self.records.append(NativeHeartTick(
+                            tick, observation, recent, expired, None, advancement,
+                            'fulfillment_retrieval_invalid', echo_matches,
+                        ))
+                        return
+                    if not self.fulfillment_owner.terminal:
+                        exploratory = self.exploration.issue(
+                            observation, tick=tick, pending=manager.pending_causal_transition,
+                            unresolved=self._unresolved,
+                        )
+                    if exploratory is None:
+                        self.time_adapter.block()
+                        self.heart.stop('fulfillment_denied_or_complete; no_idle')
+                        self.diagnostic = 'fulfillment_denied_or_complete'
+                        self.records.append(NativeHeartTick(
+                            tick, observation, recent, expired, None, advancement, self.diagnostic, echo_matches,
+                        ))
+                        return
+                elif (selected is None and not retrieval.candidates
                         and retrieval.status is NFPExpSMRetrievalStatus.NO_COMPARABLE_RECORDS
                         and self.exploration is not None
                         and self.heart.admission_open):
@@ -329,6 +379,14 @@ class NativeHeartSession:
                         )
                     self._in_flight = False
                     self.diagnostic = execution.status.value
+                    if self.fulfillment_owner is not None and execution.actuator_signal is None:
+                        self.fulfillment_owner.settle(self.exploration.execution_receipt, execution)
+                        self.time_adapter.block()
+                        self.heart.stop('fulfillment_denied; no_idle')
+                        self.records.append(NativeHeartTick(
+                            tick, observation, recent, expired, execution, advancement, self.diagnostic, echo_matches,
+                        ))
+                        return
                     if execution.actuator_signal is not None and execution.execution_occurrence_id:
                         self._unresolved.add(execution.execution_occurrence_id)
                     if execution.actuator_signal is not None and (
