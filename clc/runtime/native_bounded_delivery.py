@@ -246,7 +246,11 @@ class NativeDeliverySession(NativeHeartSession):
                  sample_enabled: Callable[[int], bool] | None = None,
                  initial_tick: int = 0, exploration_config=None,
                  exploration_authorization=None, exploration_body_port=None,
-                 fulfillment_owner=None, fulfillment_staging=False):
+                 fulfillment_owner=None, fulfillment_staging=False, fulfillment_occurrences=1):
+        if type(fulfillment_occurrences) is not int or fulfillment_occurrences not in (1, 2):
+            raise ValueError('one or two bounded fulfillment occurrences required')
+        if fulfillment_occurrences == 2 and (not fulfillment_staging or max_ticks < 4 or limits.journal_capacity < 16):
+            raise ValueError('continuation requires explicit staging, four ticks and sixteen journal slots')
         if type(fulfillment_staging) is not bool:
             raise TypeError('explicit staging boolean required')
         if fulfillment_staging and (fulfillment_owner is not None or exploration_config is not None
@@ -274,6 +278,77 @@ class NativeDeliverySession(NativeHeartSession):
         self._trusted_staged_assessment = None
         self._operational_grant_owner = None
         self._staged_event = None
+        self._fulfillment_occurrences = fulfillment_occurrences
+        self._completed_fulfillment = ()
+        self._retired_fulfillment_policy = None
+        self._continuation_acquisition = None
+
+    def factual_execution_policy(self, execution):
+        """Borrow the original policy; retiring an attempt never renews it."""
+        old = self._retired_fulfillment_policy
+        if old is not None and any(d.intent is execution.exploratory_intent for d in old.diagnostics):
+            return old
+        return self.exploration
+
+    def stage_fulfillment_continuation(self, acquisition, handoff):
+        """One explicit same-session continuation, with no action or time advance.
+
+        The latest genuine T+1 is already the current observation. Reuse its
+        identity, not a sampled/relabelled copy. Caller must first admit/capture
+        that fact and release the consumed attempt's resource. New assessment,
+        request, grant and lease are independent subsequent boundaries.
+        """
+        import weakref
+        from clc.experience.bounded_native_acquisition import BoundedNativeAcquisition, BoundedNativeFactualHandoff
+        owner, provenance = self.fulfillment_owner, self.fulfillment_provenance
+        manager = self.components.context_manager
+        if (self._fulfillment_occurrences != 2 or self._completed_fulfillment
+                or self.heart.state is not HeartState.PAUSED or provenance is None
+                or self._inside_pulse or self._in_flight or self._fulfillment_observing
+                or self._unresolved or self.time_adapter.blocked or self.delivery._closed
+                or manager.pending_causal_transition is not None
+                or self.components.world.current_tick != self.heart.tick
+                or owner is None or not owner.terminal or not owner.spent
+                or owner.attempts != 1 or owner.confirmed_occurrences != 1
+                or owner.outcome != 'confirmed_pending' or owner.lease or owner._lease is not None
+                or not owner._lease_released
+                or type(acquisition) is not BoundedNativeAcquisition
+                or acquisition._session_ref() is not self or not acquisition._live()
+                or acquisition.state != 'admitting' or len(acquisition.envelopes) != 1
+                or self.heart.max_ticks - len(self.records) < 2
+                or type(handoff) is not BoundedNativeFactualHandoff or handoff._session_ref() is not self
+                or handoff.capture_stop_reason is not None or not self.records):
+            raise ValueError('settled same-owner continuation boundary unavailable')
+        record = self.records[-1]
+        transition = record.recent
+        if (transition is None or transition.execution_occurrence_id != provenance.occurrence_id
+                or record.tick != self.heart.tick or record.execution is not None
+                or manager.current_external_sensory_window is not record.observation
+                or not any(e.transition is transition for e in acquisition.envelopes)
+                or not any(e.transition is transition for e in handoff.readout(current_tick=self.heart.tick).observations)
+                or isinstance(acquisition._binding(transition, self), str)):
+            raise ValueError('current factual admission required for continuation')
+        execution = next((r.execution for r in self.records if r.tick == transition.action_tick), None)
+        if execution is None or isinstance(acquisition._exploratory_binding(execution, transition, self), str):
+            raise ValueError('original fulfillment policy provenance unavailable')
+        events = [j.event for j in self.delivery.journal if j.stage == 'native_admitted'
+                  and j.detail == record.observation.window_id and j.event is not None]
+        if len(events) != 1 or events[0].delivery_event_id != provenance.delivery_event_id:
+            raise ValueError('current consequence provenance unavailable')
+        self._completed_fulfillment = (provenance,)
+        self._retired_fulfillment_policy = self.exploration
+        self._continuation_acquisition = weakref.ref(acquisition)
+        self.fulfillment_owner = None
+        self.exploration = None
+        self.fulfillment_provenance = None
+        self._operational_grant_owner = None
+        self._staged_request = None
+        self._staged_request_registered_at = None
+        self._trusted_staged_assessment = None
+        self._staged_observation = record.observation
+        self._staged_event = events[0]
+        self._fulfillment_staging = True
+        return record.observation
 
     def stage_fulfillment_observation(self):
         """Admit one owned observation without a pulse, action or world advance.
@@ -374,6 +449,8 @@ class NativeDeliverySession(NativeHeartSession):
                 or owner.grant.request is not self._staged_request or owner._policy is not None
                 or owner._issued_at is None or owner._issued_at < self._staged_request_registered_at
                 or owner.cancelled or owner.terminal or owner.spent or not owner.lease or owner._lease is None
+                or (self._completed_fulfillment and
+                    not self.is_trusted_staged_request(owner.grant.request))
                 or time.monotonic() >= owner.grant.request.expires_at
                 or owner.assessment is None or owner.assessment is not owner._issued_assessment
                 or owner.assessment.grant is not owner.grant
@@ -465,8 +542,8 @@ class NativeDeliverySession(NativeHeartSession):
                 event.delivery_event_id, tick)
             self.diagnostic = 'fulfillment_observation_delivered'
             # Keep the source alive and clocks aligned for the existing factual
-            # handoff, which refuses capture after STOP. No further pulse is
-            # allowed; the owner explicitly stops after capture/admission.
+            # handoff, which refuses capture after STOP. Further pulses require
+            # opt-in settled continuation and a fresh independently granted request.
             self.heart.pause()
             return record
         except BaseException:
@@ -544,7 +621,22 @@ class NativeDeliverySession(NativeHeartSession):
             if (self.fulfillment_owner is not None and self.fulfillment_owner.terminal
                     and self.fulfillment_owner.outcome == 'confirmed_pending'):
                 return self._complete_fulfillment_observation()
-            return super().step()
+            previous = self.records[-1] if self._completed_fulfillment and self.records else None
+            result = super().step()
+            # The preceding T+1 and this action share one genuine sensory tick.
+            # Preserve its recent transition while adding this tick's execution;
+            # acquisition requires a unique record per tick, not a duplicate.
+            if (previous is not None and len(self.records) >= 2
+                    and self.records[-2] is previous and self.records[-1].tick == previous.tick):
+                from dataclasses import replace
+                current = self.records[-1]
+                if current.observation is not previous.observation or current.recent is not None:
+                    self.time_adapter.block()
+                    self.heart.stop('continuation_record_conflict; no_retry')
+                    raise RuntimeError('continuation_record_conflict')
+                result = replace(current, recent=previous.recent)
+                self.records[-2:] = [result]
+            return result
         finally:
             if self.heart.state is HeartState.STOPPED:
                 self.delivery.close()

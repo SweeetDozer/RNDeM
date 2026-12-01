@@ -6,7 +6,10 @@ against hostile Python or mutation of private objects. It issues no authority.
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
+import json
 import time
+import weakref
 
 from clc.experience.bounded_native_acquisition import BoundedNativeAcquisition, _digest
 from clc.experience.evidence import ExperienceEvidenceFactory, ExperienceEvidenceComparison
@@ -87,9 +90,39 @@ class TrustedEpistemicPreparation:
             self._source_rows.append((owner, active, hidden))
         self._rows = tuple(self._rows)
         self._source_rows = tuple(self._source_rows)
+        # Bounded live certificate, not an importable historical readout. The
+        # preparation session does not acquire target pulses when its shared
+        # world later advances. Preserve its already verified source identities.
+        self._source_tick = source_session.heart.tick
+        self._source_world = weakref.ref(c.world)
+        self._source_records = tuple(source_session.records)
+        self._source_journal = tuple(j for j in source_session.delivery.journal if j.stage == 'native_admitted')
+        self._source_transitions = c.short_memory.snapshot()
+        self._source_retention = (c.short_memory.max_entries, c.short_memory.max_age_ticks)
+        self._source_envelopes = tuple(o.envelopes for o in owners)
+        # Independent immutable values, captured only after full native binding.
+        # Aliased identities above remain necessary, but are not content proof.
+        self._source_content_json = self._source_content()
+
+    def _source_content(self):
+        s = self._session
+        return json.dumps(dict(
+            scope=(s.session_id, s.delivery.VISUAL_SOURCE, s.delivery.VISUAL_STREAM),
+            records=[dict(tick=r.tick, observation=asdict(r.observation) if r.observation else None,
+                          recent=asdict(r.recent) if r.recent else None,
+                          execution=asdict(r.execution) if r.execution else None,
+                          advancement=r.advancement) for r in s.records],
+            journal=[asdict(j) for j in s.delivery.journal if j.stage == 'native_admitted'],
+            transitions=[asdict(t) for t in s.components.short_memory.snapshot()],
+            owners=[dict(scope=(o._session_id, o._source_id),
+                         limits=asdict(o.limits), deadline=o._deadline,
+                         envelopes=[asdict(e) for e in o.envelopes],
+                         candidates=[asdict(c) for c in o.candidates],
+                         proposal=asdict(o.proposal)) for o in self._owners],
+            rows=self._rows), sort_keys=True, separators=(',', ':'), allow_nan=False)
 
     @staticmethod
-    def _verify_owner(owner, active, session):
+    def _verify_owner(owner, active, session, *, retained_source=False):
         _require(owner._session_ref() is session and owner._writer_ref() is not None, 'source owner unavailable')
         _require(time.monotonic() < owner._deadline and owner.stop_diagnostic is None, 'source expired')
         _require(owner.create_result is not None and owner.create_result.status.value == 'created' and
@@ -117,7 +150,8 @@ class TrustedEpistemicPreparation:
         _require(proposal.representative_evidence_id in proposal.supporting_evidence_ids, 'representative missing')
         for e in support:
             t = e.transition
-            bound = owner._binding(t, session)
+            bound = (owner._source_binding(t, session, require_world_sync=False)
+                     if retained_source else owner._binding(t, session))
             execution = next((r.execution for r in session.records if r.tick == t.action_tick), None)
             _require(not isinstance(bound, str) and tuple(bound) == e.sensor_events and
                      execution is not None and not isinstance(owner._exploratory_binding(execution, t, session), str) and
@@ -134,6 +168,26 @@ class TrustedEpistemicPreparation:
 
     def project(self, staged_session, field, *, predicate):
         return self._project(staged_session, field, predicate=predicate, active_window=None)
+
+    def _retained_source_unchanged(self, current_tick):
+        try:
+            return self._retained_identities_unchanged(current_tick) and self._source_content() == self._source_content_json
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError, OverflowError):
+            return False
+
+    def _retained_identities_unchanged(self, current_tick):
+        def same(left, right):
+            return len(left) == len(right) and all(a is b for a, b in zip(left, right))
+        s = self._session
+        return (s.heart.tick == self._source_tick
+                and s.components.world is self._source_world()
+                and self._source_retention == (s.components.short_memory.max_entries, s.components.short_memory.max_age_ticks)
+                and all(0 <= current_tick - t.observation_tick <= self._source_retention[1]
+                        for t in self._source_transitions)
+                and same(s.records, self._source_records)
+                and same(tuple(j for j in s.delivery.journal if j.stage == 'native_admitted'), self._source_journal)
+                and same(s.components.short_memory.snapshot(), self._source_transitions)
+                and all(same(o.envelopes, saved) for o, saved in zip(self._owners, self._source_envelopes)))
 
     def _project(self, staged_session, field, *, predicate, active_window):
         _require(type(staged_session) is NativeDeliverySession and type(field) is ActiveContextField,
@@ -152,8 +206,16 @@ class TrustedEpistemicPreparation:
                      for x in s.delivery.journal), 'staged observation unavailable')
         _require(tuple(w.frames[0].values) == self._context and tuple(w.topology.shape) == self._topology,
                  'certificate context mismatch')
+        _require(self._session.components.world is self._source_world(), 'original preparation world changed')
+        _require(self._retained_source_unchanged(s.heart.tick if s.components.world is self._source_world()
+                                                 else self._session.heart.tick),
+                 'original preparation lineage changed or expired')
+        retained_source = (s._continuation_acquisition is not None
+                           and s.components.world is self._source_world()
+                           and s._continuation_acquisition() is not None
+                           and s._continuation_acquisition()._session_ref() is s)
         for owner, active, _ in self._source_rows:
-            self._verify_owner(owner, active, self._session)
+            self._verify_owner(owner, active, self._session, retained_source=retained_source)
         c = s.components
         _require(c.retrieval_config.context_similarity_threshold == 1., 'exact retrieval required')
         retrieved = c.retriever.retrieve(NFPExpSMRetrievalQuery(w), c.retrieval_config)
@@ -187,6 +249,42 @@ class TrustedEpistemicPreparation:
                  payload.get('ttl') == 1 and payload.get('activation') == expected == p.activation and
                  p.created_at_tick == s.heart.tick and p.expires_at_tick == s.heart.tick + 1,
                  'pressure binding mismatch')
+        evidence = copy.deepcopy([e for _, e in self._rows if e is not None])
+        # Only a bounded same-session continuation can expose new fulfillment
+        # facts. One observation remains support1; the unchanged assessor decides
+        # whether it is sufficient. Hidden preparation outcomes stay withheld.
+        if s._continuation_acquisition is not None:
+            acquisition = s._continuation_acquisition()
+            _require(acquisition is not None and acquisition._session_ref() is s
+                     and acquisition._live() and acquisition.state == 'admitting',
+                     'continuation acquisition unavailable')
+            fulfillment_ids = {p.occurrence_id for p in s._completed_fulfillment}
+            if s.fulfillment_provenance is not None:
+                fulfillment_ids.add(s.fulfillment_provenance.occurrence_id)
+            for candidate in acquisition.candidates:
+                support = [e for e in acquisition.envelopes if e.evidence_id in candidate.supporting_evidence_ids]
+                _require(len(support) == candidate.support_count and
+                         all(e.execution_occurrence_id in fulfillment_ids for e in support),
+                         'non-fulfillment continuation support')
+                for envelope in support:
+                    t = envelope.transition
+                    execution = next((r.execution for r in s.records if r.tick == t.action_tick), None)
+                    _require(not isinstance(acquisition._binding(t, s), str) and execution is not None
+                             and not isinstance(acquisition._exploratory_binding(execution, t, s), str)
+                             and _digest(t) == envelope.evidence_digest
+                             and ExperienceEvidenceFactory.build(t) == envelope.evidence,
+                             'continuation source no longer valid')
+                representative = candidate.representative_evidence
+                if tuple(representative.context_window.frames[0].values) != tuple(w.frames[0].values):
+                    continue
+                actions = [a for a, _ in self._rows if tuple(a['action']) == representative.action_frame.values
+                           and tuple(a['topology']) == representative.action_frame.topology.shape]
+                _require(len(actions) == 1, 'continuation action outside certificate')
+                evidence.append(dict(id=representative.evidence_id,
+                    evidence_ids=list(candidate.supporting_evidence_ids),
+                    occurrences=[e.execution_occurrence_id for e in support], context=list(self._context),
+                    identity=actions[0]['identity'], action=actions[0]['action'], topology=actions[0]['topology'],
+                    authorized=True, support=len(support), energy_delta=representative.observed_effect.delta_values[1]))
         return dict(context=dict(values=list(self._context), topology=list(self._topology), frame=w.frames[0].frame_id),
             regulation=dict(criterion=CRITERION, pressure=p.activation, committed_event=e.op_id, source_frame=w.frames[0].frame_id,
                             score_domain='041-clipped-attainment-v1'),
@@ -194,4 +292,4 @@ class TrustedEpistemicPreparation:
                       scope='relative one-step energy preservation on declared bounded candidates'),
             resources=dict(observation_slots=1, assessment_slots=1),
             actions=copy.deepcopy([a for a, _ in self._rows]),
-            evidence=copy.deepcopy([e for _, e in self._rows if e is not None]))
+            evidence=evidence)

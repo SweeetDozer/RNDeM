@@ -182,6 +182,13 @@ class _OwnedFactualSourceValidation:
         return None
 
     def _binding(self, t, s):
+        return self._source_binding(t, s, require_world_sync=True)
+
+    def _source_binding(self, t, s, *, require_world_sync):
+        """Original factual invariants; only a verified certificate may omit
+        shared-world clock equality for its already certified historical source.
+        Ordinary admission/capture always use _binding with synchronization.
+        """
         c = s.components
         if s.session_id != self._session_id or s.delivery.VISUAL_SOURCE != self._source_id:
             return 'session_scope_mismatch'
@@ -189,7 +196,7 @@ class _OwnedFactualSourceValidation:
             return self._stop('stopped_metadata_budget')
         if not any(t is item for item in c.short_memory.snapshot()):
             return 'transition_not_retained'
-        if s.heart.tick != c.world.current_tick or s.stop_report().synchronization_blocked:
+        if (require_world_sync and s.heart.tick != c.world.current_tick) or s.stop_report().synchronization_blocked:
             return 'uncertain_world_time'
         if s.heart.tick - t.observation_tick > c.short_memory.max_age_ticks:
             return 'stale_transition'
@@ -244,7 +251,7 @@ class _OwnedFactualSourceValidation:
     def _exploratory_binding(self, execution, transition, session):
         from clc.actuation.synthetic_exploration import ExploratoryIntent, SyntheticExplorationPolicy
         from clc.experience.expsm_representation import SerializedObservedEffectV1
-        intent, policy = execution.exploratory_intent, session.exploration
+        intent, policy = execution.exploratory_intent, session.factual_execution_policy(execution)
         if not all(_bounded_identity(v) for v in (session.session_id, session.delivery.VISUAL_SOURCE)):
             return 'exploratory_authorization_mismatch'
         diagnostics = ()
