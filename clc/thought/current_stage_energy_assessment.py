@@ -24,7 +24,7 @@ from clc.homeostasis.homeostasis_module import HomeostasisModule
 from clc.runtime.heart import HeartState
 from clc.runtime.native_bounded_delivery import DeliveryEvent, NativeDeliverySession, Port
 from clc.thought.qualified_energy_assessment import (
-    DiagnosticCandidate, EnergyAlternativeAssessment, EnergyObservationDescriptor,
+    DiagnosticCandidate, EnergyAlternativeAssessment, EnergyObservationDescriptor, InformationRequirement,
     RelationshipInput, SyntheticEnergySource, assess_qualified_energy_alternatives,
 )
 from clc.transduction import VisualFieldSnapshot, VisualFieldTransducer
@@ -49,6 +49,32 @@ class CurrentStageEnergyResult:
     candidate_sources: tuple[tuple[str, str], ...]
     assessment: EnergyAlternativeAssessment
     native_authority: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(frozen=True)
+class MaterialEnergyRequest:
+    """Registration-only request, with scope derived from its advisory source."""
+
+    request_id: str
+    expires_at: float
+    source: CurrentStageEnergyResult
+    cause: Literal["material_conflict"] = field(default="material_conflict", init=False)
+
+    @property
+    def provenance(self) -> str:
+        return self.source.assessment.target.stage_ref
+
+    @property
+    def task_id(self) -> str:
+        return self.source.assessment.task_id
+
+    @property
+    def context_values(self) -> tuple[float, ...]:
+        return self.source.assessment.target.pre.frames[0].values
+
+    @property
+    def requirement(self) -> InformationRequirement:
+        return self.source.assessment.information_requirement
 
 
 class CurrentStageEnergyAssessment:

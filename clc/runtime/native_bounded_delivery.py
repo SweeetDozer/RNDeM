@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
+import time
 from typing import Callable
 from uuid import uuid4
 
@@ -276,6 +278,8 @@ class NativeDeliverySession(NativeHeartSession):
         self._staged_request = None
         self._staged_request_registered_at = None
         self._trusted_staged_assessment = None
+        self._staged_energy_source = None
+        self._staged_energy_state = None
         self._operational_grant_owner = None
         self._staged_event = None
         self._fulfillment_occurrences = fulfillment_occurrences
@@ -402,24 +406,103 @@ class NativeDeliverySession(NativeHeartSession):
         Assessment and source-certificate truth are the trusted external
         experiment owner's responsibility, not validated by this method.
         """
-        import time
         from clc.actuation.epistemic_fulfillment import EpistemicRequest
+        if type(request) is not EpistemicRequest:
+            raise ValueError('staged request invalid')
+        self._register_staged_request(request)
+
+    def _staged_request_applicable(self, request):
         window = self._staged_observation
-        if (not self._fulfillment_staging or self.heart.state is not HeartState.PAUSED
-                or self._staged_request is not None or window is None
-                or type(request) is not EpistemicRequest
-                or request.provenance != self.staged_request_provenance()
-                or request.context_values != window.frames[0].values
-                or request.expires_at <= time.monotonic()
-                or window.end_tick != self.heart.tick
-                or self._staged_event is None or self._staged_event.admission_tick != self.heart.tick
-                or self.components.context_manager.current_external_sensory_window is not window
-                or self.components.world.current_tick != self.heart.tick
-                or self.components.context_manager.pending_causal_transition is not None
-                or self._unresolved):
+        return (self._fulfillment_staging and self.heart.state is HeartState.PAUSED
+                and window is not None and self._staged_event is not None
+                and request.provenance == self.staged_request_provenance()
+                and request.context_values == window.frames[0].values
+                and window.end_tick == self.heart.tick
+                and self._staged_event.admission_tick == self.heart.tick
+                and self.components.context_manager.current_external_sensory_window is window
+                and self.components.world.current_tick == self.heart.tick
+                and self.components.context_manager.pending_causal_transition is None
+                and not self._unresolved)
+
+    def _register_staged_request(self, request):
+        if (self._staged_request is not None or not self._staged_request_applicable(request)
+                or time.monotonic() >= request.expires_at):
             raise ValueError('staged request invalid')
         self._staged_request = request
         self._staged_request_registered_at = time.monotonic()
+
+    def register_staged_energy_request(self, assessment, target, relationships, *,
+                                       alternative_class_complete=False, observations=(),
+                                       fixture_qualification=None):
+        """Assess live inputs and register a material need in the existing stage slot."""
+        from clc.thought.current_stage_energy_assessment import CurrentStageEnergyAssessment, MaterialEnergyRequest
+        if type(assessment) is not CurrentStageEnergyAssessment or assessment._session is not self:
+            raise ValueError('owned current-stage ENERGY assessment required')
+        existing = self._staged_request
+        if existing is not None and self.staged_energy_request_status(existing) != 'registered':
+            raise ValueError('stage already has a request')
+        project = partial(assessment.assess, target, relationships,
+                          alternative_class_complete=alternative_class_complete,
+                          observations=observations, fixture_qualification=fixture_qualification)
+        source = project()
+        result = source.assessment
+        requirement = result.information_requirement
+        if (source.regulation.status != 'active' or result.knowledge != 'conflicting'
+                or result.task_assessment != 'material_uncertainty' or requirement is None):
+            return None
+        if existing is not None:
+            if self.staged_energy_request_status(existing) == 'registered' and source == existing.source:
+                return existing
+            raise ValueError('stage already has a different request')
+        request = MaterialEnergyRequest(str(uuid4()), time.monotonic() + 30., source)
+        self._register_staged_request(request)
+        self._staged_energy_source = project
+        self._staged_energy_state = 'registered'
+        return request
+
+    def staged_energy_request_status(self, request):
+        """Read the tracked disposition, revalidating a live request's sources."""
+        state = self._staged_energy_state
+        if request is None or request is not self._staged_request:
+            return None
+        if state != 'registered':
+            return state
+        if time.monotonic() >= request.expires_at:
+            return self._end_staged_energy_request('expired')
+        if not self._staged_request_applicable(request):
+            return self._end_staged_energy_request('invalidated')
+        try:
+            current = self._staged_energy_source()
+        except (ValueError, TypeError, OSError):
+            return self._end_staged_energy_request('invalidated')
+        if time.monotonic() >= request.expires_at:
+            return self._end_staged_energy_request('expired')
+        if (current.delivery is not request.source.delivery
+                or current.regulation.event is not request.source.regulation.event
+                or current != request.source or not self._staged_request_applicable(request)):
+            return self._end_staged_energy_request('invalidated')
+        return state
+
+    def _end_staged_energy_request(self, state):
+        # Keep the exact registered identity in the bounded stage slot.
+        self._staged_energy_source = None
+        self._staged_energy_state = state
+        return state
+
+    def cancel_staged_energy_request(self, request):
+        """Cancel the exact tracked registration without making its slot reusable."""
+        if self.staged_energy_request_status(request) != 'registered':
+            return False
+        self._end_staged_energy_request('cancelled')
+        return True
+
+    def invalidate_staged_energy_task(self, task_id):
+        """End applicability when the session owner ends the declared task."""
+        request = self._staged_request
+        if request is None or request.task_id != task_id or self.staged_energy_request_status(request) != 'registered':
+            return False
+        self._end_staged_energy_request('invalidated')
+        return True
 
     def _register_trusted_staged_request(self, assessment, request):
         """Register only the exact result of an owned assessment, never metadata."""
@@ -604,6 +687,9 @@ class NativeDeliverySession(NativeHeartSession):
             # During a pulse stop is deferred by Heart; current safe boundary
             # processing is still owned by B2. Queue cancellation follows pulse.
             if self.heart.state is HeartState.STOPPED:
+                if self._staged_energy_state == 'registered':
+                    state = 'expired' if time.monotonic() >= self._staged_request.expires_at else 'invalidated'
+                    self._end_staged_energy_request(state)
                 self.delivery.close()
         return result
 
