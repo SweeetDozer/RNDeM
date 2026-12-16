@@ -16,12 +16,14 @@ import stat
 from tempfile import NamedTemporaryFile, gettempdir
 from threading import Lock
 from typing import Literal
+from weakref import ref
 
 from clc.actuation.remembered_action_execution import NFPRememberedActionExecutionStatus
 from clc.context.causal_transition import RecentCausalTransition
 from clc.experience.bounded_native_acquisition import (
-    AcquisitionEnvelope, ExecutionProvenance, ExploratoryAcquisitionProvenance,
-    HistoricalFactualReadout, _digest,
+    AcquisitionEnvelope, BoundedNativeAcquisition, BoundedNativeFactualHandoff,
+    ExecutionProvenance, ExploratoryAcquisitionProvenance, HistoricalFactualReadout,
+    _bounded_identity, _digest,
 )
 from clc.experience.evidence import ExperienceEvidenceFactory
 from clc.patterns import NFPFrame, NFPWindow, PatternModality, PatternOrigin, PatternTopology
@@ -162,15 +164,18 @@ class RetainedFactualSource:
 class BoundedFactualRetentionWriter:
     """Single custodian for one new isolated file.
 
-    The custodian explicitly binds exact readout objects and selected occurrence
-    IDs in trusted composition. Native callers supply actual handoff readouts.
-    A constructed readout or consistent digest does not prove original capture.
+    Historical import binds exact readout objects and selected occurrence IDs.
+    Current transfer instead binds the exact live handoff, acquisition owner
+    and selected IDs. Neither policy grants acquisition or execution authority.
     Sealing ends writes and returns independent read-only source configuration.
     """
 
     def __init__(
         self, isolated_root: Path, *, capacity: int,
-        authorized: tuple[tuple[HistoricalFactualReadout, frozenset[str]], ...],
+        authorized: tuple[tuple[HistoricalFactualReadout, frozenset[str]], ...] = (),
+        current_selection: tuple[
+            BoundedNativeFactualHandoff, BoundedNativeAcquisition, frozenset[str],
+        ] | None = None,
     ) -> None:
         if type(capacity) is not int or not 1 <= capacity <= _MAX_CAPACITY:
             raise ValueError("finite retained-source capacity required")
@@ -180,6 +185,15 @@ class BoundedFactualRetentionWriter:
                        or any(type(key) is not str or not 0 < len(key) <= 256 for key in ids)
                        for readout, ids in authorized)):
             raise ValueError("explicit historical readout and occurrence selections required")
+        self._current = None
+        if current_selection is not None:
+            handoff, owner, ids = current_selection
+            if (authorized or type(handoff) is not BoundedNativeFactualHandoff
+                    or type(owner) is not BoundedNativeAcquisition
+                    or type(ids) is not frozenset or not 1 <= len(ids) <= capacity
+                    or not all(_bounded_identity(key) for key in ids)):
+                raise ValueError("explicit bounded current selection required, without historical imports")
+            self._current = (ref(handoff), ref(owner), ids)
         self._root = _isolated_root(isolated_root, writing=True)
         self._path = self._root / _FILENAME
         self._capacity = capacity
@@ -216,38 +230,71 @@ class BoundedFactualRetentionWriter:
                 rows = tuple(row for row in readout.observations if row.execution_occurrence_id == occurrence_id)
                 if len(rows) != 1 or type(rows[0]) is not AcquisitionEnvelope:
                     return "invalid"
-                record = _encode([readout.current_tick, asdict(rows[0])])
-                if len(record) > _MAX_RECORD_BYTES:
-                    return "invalid"
-                decoded = json.loads(record)
-                _observation(occurrence_id, decoded)
             except OSError:
                 return "unavailable"
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
                 return "invalid"
-            previous = self._records.get(occurrence_id)
-            if previous is not None:
-                if _encode(previous[1]) != _encode(decoded[1]):
-                    return "occurrence_conflict"
-                self._sync_directory()
-                return "duplicate"
-            if len(self._records) == self._capacity:
-                return "capacity_exhausted"
-            records = self._records | {occurrence_id: decoded}
-            raw = _encode([1, self._capacity, records])
-            stream = NamedTemporaryFile(dir=self._root, delete=False)
-            pending = Path(stream.name)
+            return self._retain_observation(rows[0], readout.current_tick, occurrence_id)
+
+    def retain_current(
+        self, handoff: BoundedNativeFactualHandoff, owner: BoundedNativeAcquisition,
+        transition: RecentCausalTransition,
+    ) -> str:
+        """Transfer through the live boundary in the session's serialized caller."""
+        with self._lock:
+            if self._sealed:
+                return "retention_sealed"
+            if (self._current is None or type(transition) is not RecentCausalTransition
+                    or not _bounded_identity(transition.execution_occurrence_id)):
+                return "unauthorized"
+            handoff_ref, owner_ref, selected = self._current
+            occurrence = transition.execution_occurrence_id
+            if (occurrence not in selected or handoff is None or handoff_ref() is not handoff
+                    or owner is None or owner_ref() is not owner):
+                return "unauthorized"
+            original = handoff._current_observation(owner, transition)
+            if isinstance(original, str):
+                return original
             try:
-                with stream:
-                    stream.write(raw)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(pending, self._path)
-                self._records, self._raw = records, raw
-                self._sync_directory()
-            finally:
-                pending.unlink(missing_ok=True)
-            return "retained"
+                if _read_file(self._root) != self._raw:
+                    return "invalid"
+            except OSError:
+                return "unavailable"
+            row, tick = original
+            return self._retain_observation(row, tick, occurrence)
+
+    def _retain_observation(self, row: AcquisitionEnvelope, tick: int, occurrence_id: str) -> str:
+        try:
+            record = _encode([tick, asdict(row)])
+            if len(record) > _MAX_RECORD_BYTES:
+                return "invalid"
+            decoded = json.loads(record)
+            _observation(occurrence_id, decoded)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            return "invalid"
+        previous = self._records.get(occurrence_id)
+        if previous is not None:
+            if _encode(previous[1]) != _encode(decoded[1]):
+                return "occurrence_conflict"
+            self._sync_directory()
+            return "duplicate"
+        if len(self._records) == self._capacity:
+            return "capacity_exhausted"
+        records = self._records | {occurrence_id: decoded}
+        raw = _encode([1, self._capacity, records])
+        stream = NamedTemporaryFile(dir=self._root, delete=False)
+        pending = Path(stream.name)
+        try:
+            with stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(pending, self._path)
+            self._records, self._raw = records, raw
+            self._sync_directory()
+        finally:
+            pending.unlink(missing_ok=True)
+        return "retained"
 
     def seal(self) -> RetainedFactualSource:
         with self._lock:
@@ -256,4 +303,5 @@ class BoundedFactualRetentionWriter:
             self._sync_directory()
             self._sealed = True
             self._authorized = ()
+            self._current = None
             return RetainedFactualSource(self._root, sha256(self._raw).hexdigest())

@@ -669,8 +669,8 @@ class BoundedNativeFactualHandoff(_OwnedFactualSourceValidation):
     """Opt-in same-session genuine-fact capture into existing ShortMemory.
 
     Explicit trusted synchronous experiment owner grants capture_authorized;
-    reader may obtain only historical immutable facts. No runtime hook, source
-    restart, operational admission, writer, grouping or selector is provided.
+    reader may obtain only historical immutable facts. An explicit custodian
+    can verify a selected live observation without invoking operational admission.
     Source is borrowed weakly only during capture. A separate ShortMemory owns
     up to capacity raw transitions; bounded matching provenance expires/evicts
     with them. Non-evicting occurrence/digest keys last only for this handoff.
@@ -788,6 +788,41 @@ class BoundedNativeFactualHandoff(_OwnedFactualSourceValidation):
         self._provenance[occurrence] = envelope
         self._prune(tick)
         return FactualCaptureResult('captured_fact', occurrence)
+
+    def _current_observation(
+        self, owner: BoundedNativeAcquisition, transition: RecentCausalTransition,
+    ) -> tuple[AcquisitionEnvelope, int] | str:
+        """Borrow an original captured and admitted fact at a serialized boundary."""
+        from clc.runtime.heart import HeartState
+
+        session = self._session_ref()
+        if (session is None or owner._session_ref() is not session
+                or (owner._session_id, owner._source_id) != (self._session_id, self._source_id)):
+            return 'source_mismatch'
+        if (not self._authorized or self._capture_stop is not None
+                or session.heart.state not in (HeartState.RUNNING, HeartState.PAUSED)
+                or session._inside_pulse or session.delivery._closed):
+            return 'source_closed'
+        if not owner._live() or owner.state != 'admitting':
+            return 'owner_inactive'
+        if (status := self._payload_status(transition)) is not None:
+            return status
+        binding = self._binding(transition, session)
+        if isinstance(binding, str):
+            return binding
+        tick = session.records[-1].tick
+        occurrence = transition.execution_occurrence_id
+        row = self._provenance.get(occurrence)
+        admitted = owner._envelopes.get(occurrence)
+        if (tick < self._tick or tick - transition.observation_tick > self.limits.max_age_ticks
+                or not any(item is transition for item in self._retention.snapshot())
+                or type(row) is not AcquisitionEnvelope or type(admitted) is not AcquisitionEnvelope
+                or row.transition is not transition or admitted.transition is not transition
+                or row != admitted or self._seen.get(occurrence) != row.evidence_digest
+                or len(row.sensor_events) != len(binding)
+                or any(captured is not original for captured, original in zip(row.sensor_events, binding))):
+            return 'missing_original_envelope'
+        return row, tick
 
     def readout(self, *, current_tick: int) -> HistoricalFactualReadout:
         """Monotonic bounded historical read; never reopens the source lifecycle."""
