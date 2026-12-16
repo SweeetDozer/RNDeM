@@ -21,6 +21,7 @@ from clc.experience.bounded_native_acquisition import (
     HistoricalFactualReadout, _digest,
 )
 from clc.experience.evidence import ExperienceEvidenceFactory
+from clc.experience.retained_factual_source import RetainedFactualSource
 from clc.experience.expsm_representation import (
     SerializedNFPActionV1, SerializedNFPContextV1, canonical_json,
 )
@@ -144,7 +145,7 @@ class RecoveredEnergyRelation:
 
 @dataclass(frozen=True)
 class HistoricalEnergySource:
-    """Read from independently supplied BoundedNativeFactualHandoff readouts.
+    """Read from a separately configured sealed source or native factual readouts.
 
     The composing owner binds the graph's numeric source to this read view
     independently of the edge. Native session, sensor and historical owner
@@ -153,7 +154,8 @@ class HistoricalEnergySource:
     """
 
     source_id: int
-    readouts: tuple[HistoricalFactualReadout, ...]
+    readouts: tuple[HistoricalFactualReadout, ...] = ()
+    retained: RetainedFactualSource | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.source_id) is not int or self.source_id < 1:
@@ -161,13 +163,24 @@ class HistoricalEnergySource:
         if type(self.readouts) is not tuple or any(type(row) is not HistoricalFactualReadout
                                                    for row in self.readouts):
             raise TypeError("native historical factual readouts required")
+        if self.retained is not None:
+            if type(self.retained) is not RetainedFactualSource:
+                raise TypeError("sealed retained factual source required")
+            if self.readouts:
+                raise ValueError("select one historical source configuration")
 
     def resolve_observation(self, source_id: int, observation_id: str) -> EnergyObservation | None:
         """Look up the original occurrence, withholding ambiguous or invalid records."""
         if type(source_id) is not int or source_id != self.source_id:
             return None
+        readouts = self.readouts
+        if self.retained is not None:
+            result = self.retained.read(observation_id)
+            if result.status != "resolved":
+                return None
+            readouts = (HistoricalFactualReadout((result.envelope,), result.read_tick),)
         resolved = None
-        for readout in self.readouts:
+        for readout in readouts:
             if (readout.scope != "HISTORICAL_FACTS_ONLY_NO_OPERATIONAL_AUTHORITY"
                     or type(readout.current_tick) is not int or type(readout.observations) is not tuple):
                 return None
