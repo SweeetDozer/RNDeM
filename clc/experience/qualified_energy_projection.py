@@ -1,25 +1,35 @@
 """Read-only projection of one recovered ENERGY coordinate for staged P0.
 
 The owner supplies a stable read view of one AKBSM store, the exact staged
-target and a qualification provider under serialized composition. A target is
-a description of a stage; only the existing preparation can validate a live
-certificate. Results carry evidence for review and issue no permissions.
+target and native historical factual readouts under serialized composition.
+A target describes a stage. The existing preparation validates live
+certificates. Results carry evidence for review and issue no permissions.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import re
-from typing import Literal, Protocol, TYPE_CHECKING
+from typing import Callable, Literal, TYPE_CHECKING
 
 from Memory.AKBSM.AKBSM_CRUD import AKBSMCRUD, AKBSMError
+from clc.actuation.motor import ActionTransducer
+from clc.actuation.remembered_action_execution import NFPRememberedActionExecutionStatus
+from clc.context.causal_transition import RecentCausalTransition
+from clc.experience.bounded_native_acquisition import (
+    AcquisitionEnvelope, ExecutionProvenance, ExploratoryAcquisitionProvenance,
+    HistoricalFactualReadout, _digest,
+)
+from clc.experience.evidence import ExperienceEvidenceFactory
 from clc.experience.expsm_representation import (
     SerializedNFPActionV1, SerializedNFPContextV1, canonical_json,
 )
 from clc.homeostasis.experimental_body_energy import CRITERION
 from clc.patterns import NFPFrame, NFPWindow, PatternModality, PatternOrigin, PatternTopology
 from clc.patterns.reactivation import NFPReactivation
+from clc.runtime.native_bounded_delivery import BoundedNativeDelivery, DeliveryEvent, Port
 from clc.storage_models.akbsm_adapter import AKBSMAdapter
+from clc.transduction import VisualFieldSnapshot, VisualFieldTransducer
 
 if TYPE_CHECKING:
     from clc.experience.trusted_epistemic_projection import TrustedEpistemicPreparation
@@ -33,6 +43,7 @@ ENERGY_COORDINATE = 1
 RELATION_TYPE = "expected_next_normalized_energy_v1"
 SOURCE_NODE_TYPE = "staged_p0_action_context_v1"
 POST_NODE_TYPE = "next_normalized_energy_v1"
+HISTORICAL_QUALIFICATION = "historical_full_exact_matching_post_energy_v1"
 
 
 def _full_observation(frame: NFPFrame) -> bool:
@@ -107,11 +118,18 @@ class EnergyObservation:
     before: NFPFrame
     action: SerializedNFPActionV1
     after: NFPFrame
+    historical: AcquisitionEnvelope | None = None
 
     @property
     def reference(self) -> tuple[str, str]:
-        content = canonical_json(asdict(self))
-        return self.after.frame_id, sha256(content.encode()).hexdigest()
+        content = asdict(self)
+        if self.historical is None:
+            # Preserve the original RND-067 technical witness's reference format.
+            del content["historical"]
+            identity = self.after.frame_id
+        else:
+            identity = self.historical.execution_occurrence_id
+        return identity, sha256(canonical_json(content).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -124,19 +142,107 @@ class RecoveredEnergyRelation:
     observation_refs: tuple[tuple[str, str], ...]
 
 
-class EnergySourceQualification(Protocol):
-    """Resolve original evidence, then apply a supplied policy to the verified binding."""
+@dataclass(frozen=True)
+class HistoricalEnergySource:
+    """Read from independently supplied BoundedNativeFactualHandoff readouts.
+
+    The composing owner binds the graph's numeric source to this read view
+    independently of the edge. Native session, sensor and historical owner
+    identities come from the envelopes. A readout is an as-of snapshot, with
+    no live ownership or admission capability and no archive-loading API.
+    """
+
+    source_id: int
+    readouts: tuple[HistoricalFactualReadout, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.source_id) is not int or self.source_id < 1:
+            raise ValueError("positive graph source identity required")
+        if type(self.readouts) is not tuple or any(type(row) is not HistoricalFactualReadout
+                                                   for row in self.readouts):
+            raise TypeError("native historical factual readouts required")
 
     def resolve_observation(self, source_id: int, observation_id: str) -> EnergyObservation | None:
-        """Return original content from the approved source, or None if unavailable."""
-        ...
+        """Look up the original occurrence, withholding ambiguous or invalid records."""
+        if type(source_id) is not int or source_id != self.source_id:
+            return None
+        resolved = None
+        for readout in self.readouts:
+            if (readout.scope != "HISTORICAL_FACTS_ONLY_NO_OPERATIONAL_AUTHORITY"
+                    or type(readout.current_tick) is not int or type(readout.observations) is not tuple):
+                return None
+            for row in readout.observations:
+                if type(row) is not AcquisitionEnvelope:
+                    return None
+                if row.execution_occurrence_id != observation_id:
+                    continue
+                try:
+                    item = self._resolve_envelope(row, readout.current_tick)
+                    if item is None or (resolved is not None and item.reference != resolved.reference):
+                        return None
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    return None
+                resolved = item
+        return resolved
 
-    def qualify(
-        self, target: StagedEnergyTarget, relation: RecoveredEnergyRelation,
-        observations: tuple[EnergyObservation, ...],
-    ) -> str | None:
-        """Return the policy's qualification reference, or None to withhold."""
-        ...
+    def _resolve_envelope(self, row: AcquisitionEnvelope, read_tick: int) -> EnergyObservation | None:
+        t, x = row.transition, row.execution
+        if (type(t) is not RecentCausalTransition or not row.session_id
+                or not t.execution_occurrence_id or row.source_id != BoundedNativeDelivery.VISUAL_SOURCE
+                or (row.execution_occurrence_id, row.transition_id, row.action_tick, row.observation_tick)
+                != (t.execution_occurrence_id, t.transition_id, t.action_tick, t.observation_tick)
+                or not 0 <= t.action_tick < t.observation_tick <= read_tick
+                or t.observation_tick != t.action_tick + 1
+                or (row.before_window_id, row.action_frame_id, row.after_window_id)
+                != (t.before_sensory_window.window_id, t.action_frame.frame_id, t.after_sensory_window.window_id)
+                or row.evidence_digest != _digest(t) or row.evidence != ExperienceEvidenceFactory.build(t)
+                or row.evidence_id != row.evidence.evidence_id):
+            return None
+        if (type(x) is not ExecutionProvenance
+                or x.status is not NFPRememberedActionExecutionStatus.ACTION_EXECUTED_OBSERVATION_PENDING
+                or (x.execution_occurrence_id, x.action_frame_id, x.action_tick, x.pending_transition_id)
+                != (row.execution_occurrence_id, row.action_frame_id, row.action_tick, row.transition_id)
+                or ActionTransducer().transduce(t.action_frame).source_frame_ref != x.signal_source_frame_ref):
+            return None
+        owner = row.exploratory_provenance
+        if owner is None:
+            if not x.source_experience_id:
+                return None
+        elif (type(owner) is not ExploratoryAcquisitionProvenance or x.source_experience_id is not None
+              or (owner.session_id, owner.source_id, owner.transition_id, owner.execution_occurrence_id)
+              != (row.session_id, row.source_id, row.transition_id, row.execution_occurrence_id)):
+            return None
+
+        before, = t.before_sensory_window.frames
+        after, = t.after_sensory_window.frames
+        pre_event, post_event = row.sensor_events
+        if (not self._matches_delivery(row, pre_event, before)
+                or not self._matches_delivery(row, post_event, after)
+                or row.sensor_event_ids != (pre_event.delivery_event_id, post_event.delivery_event_id)
+                or pre_event.delivery_event_id == post_event.delivery_event_id
+                or not (pre_event.port is Port.SENSORY or pre_event.port is Port.CONSEQUENCE)
+                or post_event.port is not Port.CONSEQUENCE
+                or post_event.execution_occurrence_id != row.execution_occurrence_id
+                or pre_event.admission_order >= post_event.admission_order
+                or pre_event.source_sequence == post_event.source_sequence
+                or before.active_tick != t.action_tick or after.active_tick != t.observation_tick):
+            return None
+        return EnergyObservation(self.source_id, before, SerializedNFPActionV1.from_frame(t.action_frame),
+                                 after, row)
+
+    @staticmethod
+    def _matches_delivery(row: AcquisitionEnvelope, event: DeliveryEvent, frame: NFPFrame) -> bool:
+        return (
+            _full_observation(frame) and type(event) is DeliveryEvent
+            and type(event.payload) is VisualFieldSnapshot
+            and event.session_id == row.session_id and event.source_id == row.source_id
+            and event.stream_id == BoundedNativeDelivery.VISUAL_STREAM
+            and bool(event.delivery_event_id) and event.native_refs == (frame.provenance_ref,)
+            and event.admission_tick == event.payload.active_tick == frame.active_tick
+            and event.source_sequence == event.payload.snapshot_id
+            and event.source_timestamp is None
+            and VisualFieldTransducer().transduce(event.payload, frame_id=frame.frame_id) == frame
+        )
 
 
 @dataclass(frozen=True)
@@ -183,11 +289,20 @@ class EnergyProjection:
 
 def project_expected_energy(
     store: AKBSMCRUD, target: StagedEnergyTarget,
-    *, qualification: EnergySourceQualification | None = None,
+    *, source: HistoricalEnergySource | None = None,
 ) -> EnergyProjection:
-    """Recover all direct alternatives for one canonical source under the supplied policy."""
-    if qualification is None:
+    """Recover and qualify alternatives from the independent native read view."""
+    if type(source) is not HistoricalEnergySource:
         return EnergyProjection(target, ())
+    return _project_expected_energy(store, target, source.resolve_observation, _qualify_historical)
+
+
+def _project_expected_energy(
+    store: AKBSMCRUD, target: StagedEnergyTarget,
+    resolve: Callable[[int, str], EnergyObservation | None],
+    qualify: Callable[[StagedEnergyTarget, RecoveredEnergyRelation, tuple[EnergyObservation, ...]], str | None],
+) -> EnergyProjection:
+    """Shared RND-067 recovery and projection, including the original technical witness."""
     source = target.source_pattern_id
     try:
         expected_source = {"type": SOURCE_NODE_TYPE, "nfp": target.source_payload()}
@@ -211,10 +326,12 @@ def project_expected_energy(
         relation = _recover_post(store, target, source, edge_id, edge)
         if relation is None:
             continue
-        observations = _verify_lineage(qualification, target, relation)
+        observations = _verify_lineage(resolve, relation)
         if observations is None:
             continue
-        approval = qualification.qualify(target, relation, observations)
+        if not _matches_energy_rule(target, relation, observations):
+            continue
+        approval = qualify(target, relation, observations)
         if type(approval) is str and approval.strip():
             delta = relation.recovered_post.values[0] - pre_energy
             alternatives.append(ExpectedEnergyConsequence(relation, approval, delta))
@@ -234,11 +351,12 @@ def _recover_post(
         values, refs = row["nfp"]
         if (row["type"] != POST_NODE_TYPE or type(values) is not list or len(values) != 1
                 or type(values[0]) not in (int, float)
-                or type(refs) is not list or len(refs) != 2
+                or type(refs) is not list
                 or any(type(ref) is not list or len(ref) != 2 or type(ref[0]) is not str
                        or not ref[0] or type(ref[1]) is not str
                        or not re.fullmatch(r"[0-9a-f]{64}", ref[1]) for ref in refs)
-                or refs[0][0] == refs[1][0]):
+                or len({tuple(ref) for ref in refs}) != 2
+                or len({ref[0] for ref in refs}) != 2):
             return None
         frame = NFPFrame(post_id, PatternModality.INTERNAL, PatternOrigin.INTERNAL_STATE,
                          PatternTopology((1,)), tuple(values), target.pre.end_tick)
@@ -252,23 +370,44 @@ def _recover_post(
 
 
 def _verify_lineage(
-    provider: EnergySourceQualification, target: StagedEnergyTarget, relation: RecoveredEnergyRelation,
+    resolve: Callable[[int, str], EnergyObservation | None], relation: RecoveredEnergyRelation,
 ) -> tuple[EnergyObservation, ...] | None:
     observations = []
-    for observation_id, digest in relation.observation_refs:
-        item = provider.resolve_observation(relation.source_id, observation_id)
+    for observation_id, digest in dict.fromkeys(relation.observation_refs):
+        item = resolve(relation.source_id, observation_id)
         if (type(item) is not EnergyObservation or type(item.source_id) is not int
                 or item.source_id != relation.source_id or type(item.action) is not SerializedNFPActionV1
-                or item.action != target.action or not _full_observation(item.before)
+                or not _full_observation(item.before)
                 or not _full_observation(item.after) or item.reference != (observation_id, digest)
-                or item.after.active_tick != item.before.active_tick + 1
-                or item.before.values != target.pre.frames[0].values
-                or item.after.values[ENERGY_COORDINATE] != relation.recovered_post.values[0]):
+                or item.after.active_tick != item.before.active_tick + 1):
             return None
         observations.append(item)
-    left, right = observations
-    if (left.before.frame_id == right.before.frame_id
-            or left.before.provenance_ref == right.before.provenance_ref
-            or left.after.provenance_ref == right.after.provenance_ref):
-        return None
     return tuple(observations)
+
+
+def _matches_energy_rule(
+    target: StagedEnergyTarget, relation: RecoveredEnergyRelation, observations: tuple[EnergyObservation, ...],
+) -> bool:
+    """Two exact Full PRE/action matches must each observe the recovered POST ENERGY."""
+    return all(
+        item.action == target.action
+        and item.before.values == target.pre.frames[0].values
+        and item.after.values[ENERGY_COORDINATE] == relation.recovered_post.values[0]
+        for item in observations
+    )
+
+
+def _qualify_historical(
+    target: StagedEnergyTarget, relation: RecoveredEnergyRelation, observations: tuple[EnergyObservation, ...],
+) -> str | None:
+    # Native snapshot numbers are local to a session. Renewed frame IDs do
+    # not change either the scope of a snapshot or the original occurrence.
+    left, right = (item.historical for item in observations)
+    if left is None or right is None:
+        return None
+    for a, b in zip(left.sensor_events, right.sensor_events):
+        if (a.delivery_event_id == b.delivery_event_id or
+                (a.session_id, a.source_id, a.stream_id, a.source_sequence) ==
+                (b.session_id, b.source_id, b.stream_id, b.source_sequence)):
+            return None
+    return HISTORICAL_QUALIFICATION

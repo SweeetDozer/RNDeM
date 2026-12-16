@@ -25,7 +25,7 @@ from clc.experience.expsm_native_create import NFPExpSMCreationRequestValidator
 from clc.experience.expsm_representation import SerializedNFPActionV1
 from clc.experience.qualified_energy_projection import (
     CONTEXT_ROLES, ENERGY_COORDINATE, POST_NODE_TYPE, RELATION_TYPE, SOURCE_NODE_TYPE, TASK,
-    EnergyObservation, StagedEnergyTarget, project_expected_energy,
+    EnergyObservation, StagedEnergyTarget, _project_expected_energy, project_expected_energy,
 )
 from clc.expsm.expsm_activation_module import ExpSMActivationModule
 from clc.expsm.nfp_operational_retrieval import NFPExpSMRetriever, NFPExpSMRetrievalConfig
@@ -90,6 +90,11 @@ class ResearchQualification:
         return None
 
     def qualify(self, target, relation, observations):
+        left, right = observations
+        if (left.before.frame_id == right.before.frame_id
+                or left.before.provenance_ref == right.before.provenance_ref
+                or left.after.provenance_ref == right.after.provenance_ref):
+            return None
         binding = (relation.source_pattern_id, relation.recovered_post.provenance_ref,
                    relation.observation_refs)
         refs = tuple(item.reference for item in observations)
@@ -161,7 +166,8 @@ class ProjectionTests(unittest.TestCase):
                     for p in root.rglob("*") if p.is_file()}
 
         before = files()
-        result = project_expected_energy(store, self.target, qualification=policy)
+        result = (project_expected_energy(store, self.target) if policy is None else
+                  _project_expected_energy(store, self.target, policy.resolve_observation, policy.qualify))
         self.assertEqual(files(), before)
         self.assertIs(self.stage.components.context_manager.current_external_sensory_window, self.target.pre)
         self.assertIsNone(self.stage.components.context_manager.pending_causal_transition)
