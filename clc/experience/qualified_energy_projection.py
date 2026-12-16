@@ -141,6 +141,7 @@ class RecoveredEnergyRelation:
     retained_status: int
     recovered_post: NFPFrame
     observation_refs: tuple[tuple[str, str], ...]
+    source_bindings: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -259,6 +260,32 @@ class HistoricalEnergySource:
 
 
 @dataclass(frozen=True)
+class RetainedEnergySourcePair:
+    """One bounded composition of two independently configured sealed read views."""
+
+    left: HistoricalEnergySource
+    right: HistoricalEnergySource
+
+    def __post_init__(self) -> None:
+        if any(type(view) is not HistoricalEnergySource or view.retained is None
+               for view in (self.left, self.right)):
+            raise TypeError("two sealed historical read views required")
+        if (self.left.source_id == self.right.source_id
+                or self.left.retained.isolated_root == self.right.retained.isolated_root
+                or self.left.retained.seal == self.right.retained.seal):
+            raise ValueError("distinct retained custody required")
+
+    @property
+    def bindings(self) -> tuple[tuple[int, str], tuple[int, str]]:
+        return ((self.left.source_id, self.left.retained.seal),
+                (self.right.source_id, self.right.retained.seal))
+
+    def resolve_observation(self, source_id: int, observation_id: str) -> EnergyObservation | None:
+        view = self.left if source_id == self.left.source_id else self.right
+        return view.resolve_observation(source_id, observation_id)
+
+
+@dataclass(frozen=True)
 class ExpectedEnergyConsequence:
     relation: RecoveredEnergyRelation
     qualification_ref: str
@@ -302,18 +329,22 @@ class EnergyProjection:
 
 def project_expected_energy(
     store: AKBSMCRUD, target: StagedEnergyTarget,
-    *, source: HistoricalEnergySource | None = None,
+    *, source: HistoricalEnergySource | RetainedEnergySourcePair | None = None,
 ) -> EnergyProjection:
     """Recover and qualify alternatives from the independent native read view."""
-    if type(source) is not HistoricalEnergySource:
-        return EnergyProjection(target, ())
-    return _project_expected_energy(store, target, source.resolve_observation, _qualify_historical)
+    if type(source) is RetainedEnergySourcePair:
+        return _project_expected_energy(store, target, source.resolve_observation, _qualify_historical,
+                                        source_bindings=source.bindings)
+    if type(source) is HistoricalEnergySource:
+        return _project_expected_energy(store, target, source.resolve_observation, _qualify_historical)
+    return EnergyProjection(target, ())
 
 
 def _project_expected_energy(
     store: AKBSMCRUD, target: StagedEnergyTarget,
     resolve: Callable[[int, str], EnergyObservation | None],
     qualify: Callable[[StagedEnergyTarget, RecoveredEnergyRelation, tuple[EnergyObservation, ...]], str | None],
+    *, source_bindings: tuple[tuple[int, str], ...] = (),
 ) -> EnergyProjection:
     """Shared RND-067 recovery and projection, including the original technical witness."""
     source = target.source_pattern_id
@@ -337,7 +368,7 @@ def _project_expected_energy(
     alternatives = []
     for edge_id, edge in retained.items():
         relation = _recover_post(store, target, source, edge_id, edge)
-        if relation is None:
+        if relation is None or relation.source_bindings != source_bindings:
             continue
         observations = _verify_lineage(resolve, relation)
         if observations is None:
@@ -361,7 +392,27 @@ def _recover_post(
         return None
     try:
         row = store.read_nfp(post_id)
-        values, refs = row["nfp"]
+        payload = row["nfp"]
+        if type(payload) is not list:
+            return None
+        values, refs = payload[:2]
+        bindings = ()
+        if len(payload) == 3:
+            qualification = payload[2]
+            if (type(qualification) is not dict or set(qualification) != {"rule", "sources"}
+                    or qualification["rule"] != HISTORICAL_QUALIFICATION):
+                return None
+            raw_bindings = qualification["sources"]
+            if (type(raw_bindings) is not list or len(raw_bindings) != 2
+                    or any(type(binding) is not list or len(binding) != 2
+                           or type(binding[0]) is not int or binding[0] < 1
+                           or type(binding[1]) is not str or not re.fullmatch(r"[0-9a-f]{64}", binding[1])
+                           for binding in raw_bindings)
+                    or raw_bindings[0][0] != source_id):
+                return None
+            bindings = tuple(tuple(binding) for binding in raw_bindings)
+        elif len(payload) != 2:
+            return None
         if (row["type"] != POST_NODE_TYPE or type(values) is not list or len(values) != 1
                 or type(values[0]) not in (int, float)
                 or type(refs) is not list
@@ -369,7 +420,8 @@ def _recover_post(
                        or not ref[0] or type(ref[1]) is not str
                        or not re.fullmatch(r"[0-9a-f]{64}", ref[1]) for ref in refs)
                 or len({tuple(ref) for ref in refs}) != 2
-                or len({ref[0] for ref in refs}) != 2):
+                or len({ref[0] for ref in refs}) != 2
+                or (bindings and len(refs) != 2)):
             return None
         frame = NFPFrame(post_id, PatternModality.INTERNAL, PatternOrigin.INTERNAL_STATE,
                          PatternTopology((1,)), tuple(values), target.pre.end_tick)
@@ -377,7 +429,7 @@ def _recover_post(
             frame, new_frame_id=f"energy-reactivation:{edge_id}:{post_id}", active_tick=target.pre.end_tick,
         )
         return RecoveredEnergyRelation(edge_id, source, source_id, status, recovered,
-                                       tuple(tuple(ref) for ref in refs))
+                                       tuple(tuple(ref) for ref in refs), bindings)
     except (AKBSMError, OSError, ValueError, TypeError, KeyError, OverflowError):
         return None
 
@@ -386,10 +438,12 @@ def _verify_lineage(
     resolve: Callable[[int, str], EnergyObservation | None], relation: RecoveredEnergyRelation,
 ) -> tuple[EnergyObservation, ...] | None:
     observations = []
-    for observation_id, digest in dict.fromkeys(relation.observation_refs):
-        item = resolve(relation.source_id, observation_id)
+    refs = tuple(dict.fromkeys(relation.observation_refs))
+    source_ids = tuple(binding[0] for binding in relation.source_bindings) or (relation.source_id,) * len(refs)
+    for source_id, (observation_id, digest) in zip(source_ids, refs):
+        item = resolve(source_id, observation_id)
         if (type(item) is not EnergyObservation or type(item.source_id) is not int
-                or item.source_id != relation.source_id or type(item.action) is not SerializedNFPActionV1
+                or item.source_id != source_id or type(item.action) is not SerializedNFPActionV1
                 or not _full_observation(item.before)
                 or not _full_observation(item.after) or item.reference != (observation_id, digest)
                 or item.after.active_tick != item.before.active_tick + 1):
@@ -402,12 +456,13 @@ def _matches_energy_rule(
     target: StagedEnergyTarget, relation: RecoveredEnergyRelation, observations: tuple[EnergyObservation, ...],
 ) -> bool:
     """Two exact Full PRE/action matches must each observe the recovered POST ENERGY."""
-    return all(
-        item.action == target.action
-        and item.before.values == target.pre.frames[0].values
-        and item.after.values[ENERGY_COORDINATE] == relation.recovered_post.values[0]
-        for item in observations
-    )
+    return all(_matches_energy_scope(item, target.pre.frames[0], target.action)
+               and item.after.values[ENERGY_COORDINATE] == relation.recovered_post.values[0]
+               for item in observations)
+
+
+def _matches_energy_scope(item: EnergyObservation, pre: NFPFrame, action: SerializedNFPActionV1) -> bool:
+    return item.before.values == pre.values and item.action == action
 
 
 def _qualify_historical(
@@ -415,12 +470,18 @@ def _qualify_historical(
 ) -> str | None:
     # Native snapshot numbers are local to a session. Renewed frame IDs do
     # not change either the scope of a snapshot or the original occurrence.
-    left, right = (item.historical for item in observations)
+    return HISTORICAL_QUALIFICATION if _distinct_historical_observations(*observations) else None
+
+
+def _distinct_historical_observations(first: EnergyObservation, second: EnergyObservation) -> bool:
+    left, right = first.historical, second.historical
     if left is None or right is None:
-        return None
+        return False
+    if left.execution_occurrence_id == right.execution_occurrence_id:
+        return False
     for a, b in zip(left.sensor_events, right.sensor_events):
         if (a.delivery_event_id == b.delivery_event_id or
                 (a.session_id, a.source_id, a.stream_id, a.source_sequence) ==
                 (b.session_id, b.source_id, b.stream_id, b.source_sequence)):
-            return None
-    return HISTORICAL_QUALIFICATION
+            return False
+    return True
