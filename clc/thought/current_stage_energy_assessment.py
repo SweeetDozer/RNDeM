@@ -112,8 +112,7 @@ class CurrentStageEnergyAssessment:
         self._session = session
         self._task_id = task_id
         self._criterion = criterion
-        self._window = session._staged_observation
-        self._delivery = session._staged_event
+        self._window, self._delivery = self._stage_inputs()
         self._require_current_stage()
 
         self._signal = assess_body_energy(self._window, self._window.end_tick)
@@ -145,7 +144,7 @@ class CurrentStageEnergyAssessment:
             eligible.extend(items)
             return items
 
-        session.components.activation.activate_native(
+        self._activation().activate_native(
             self._retrieval.candidates, experimental_pre_budget_transform=capture,
         )
         self._eligible = tuple(eligible)
@@ -179,7 +178,7 @@ class CurrentStageEnergyAssessment:
             raise ValueError("invalid owned body description")
         if any(row.action == action for row in self._retrieval.candidates):
             raise ValueError("action has applicable retrieved experience; use its distinct retrieval path")
-        stage = s.staged_request_provenance()
+        stage = self._stage_ref()
         event = self._delivery.delivery_event_id
         payload = [stage, event, action.to_json_data(), port.sensory_shape, port.legal_commands]
         identity = "considered-body:" + sha256(canonical_json(payload).encode()).hexdigest()
@@ -192,6 +191,18 @@ class CurrentStageEnergyAssessment:
         source = self._considered_source
         if source is not None and self._describe_considered_action(source.action) != source:
             raise ValueError("owned body description changed since advisory preparation")
+
+    def _stage_inputs(self):
+        return self._session._staged_observation, self._session._staged_event
+
+    def _stage_ref(self) -> str:
+        return self._session.staged_request_provenance()
+
+    def _regulatory_manager(self):
+        return self._session.components.context_manager
+
+    def _activation(self):
+        return self._session.components.activation
 
     def _require_current_stage(self) -> None:
         s, window, event = self._session, self._window, self._delivery
@@ -230,7 +241,7 @@ class CurrentStageEnergyAssessment:
         if candidate is None:
             raise ValueError("native candidate unavailable at this stage")
         return StagedEnergyTarget(
-            self._session.staged_request_provenance(), self._delivery.delivery_event_id,
+            self._stage_ref(), self._delivery.delivery_event_id,
             self._window, candidate.retrieval_candidate_id, candidate.action,
         )
 
@@ -241,7 +252,7 @@ class CurrentStageEnergyAssessment:
             self._require_current_inputs()
         if self._signal is None or self._produced is not None:
             return self._regulation()
-        manager = self._session.components.context_manager
+        manager = self._regulatory_manager()
         if len(manager.ops_pool):
             raise ValueError("advisory regulatory commit requires an empty context operation pool")
         memory = manager.memory
@@ -268,7 +279,7 @@ class CurrentStageEnergyAssessment:
         unavailable = CurrentEnergyRegulation("unavailable", signal)
         if produced is None:
             return unavailable
-        memory = self._session.components.context_manager.memory
+        memory = self._regulatory_manager().memory
         committed = [event for event in memory.events if event.op_id == produced.op_id]
         if len(committed) != 1:
             return unavailable

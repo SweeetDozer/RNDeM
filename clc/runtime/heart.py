@@ -37,6 +37,7 @@ class Heart:
         self._state = HeartState.READY
         self._inside_step = False
         self._boundary_request: tuple[HeartState, str] | None = None
+        self._pause_identity: object | None = None
         self.diagnostic = "ready"
 
     @property
@@ -51,6 +52,11 @@ class Heart:
     def admission_open(self) -> bool:
         return self.state is HeartState.RUNNING and self._boundary_request is None
 
+    @property
+    def pause_identity(self) -> object | None:
+        """Identify one continuous pause for serialized, read-only consumers."""
+        return self._pause_identity if self.state is HeartState.PAUSED else None
+
     def start(self) -> None:
         if self.state is HeartState.READY:
             self._state = HeartState.RUNNING
@@ -64,6 +70,7 @@ class Heart:
             else:
                 self._state = HeartState.PAUSED
                 self.diagnostic = "paused"
+                self._pause_identity = object()
 
     def resume(self) -> None:
         if self.state is HeartState.PAUSED:
@@ -101,6 +108,8 @@ class Heart:
             if self._boundary_request is not None:
                 self._state, self.diagnostic = self._boundary_request
                 self._boundary_request = None
+                if self.state is HeartState.PAUSED:
+                    self._pause_identity = object()
 
     def run(
         self, pulse: Callable[[int], object], *, paced: bool = False,
