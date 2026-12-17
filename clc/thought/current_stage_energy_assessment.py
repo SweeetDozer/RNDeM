@@ -5,11 +5,16 @@ contract. Nothing here produces a selection packet, request, or action.
 """
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Literal
 
+from clc.actuation.motor import ACTION_MOTOR_TOPOLOGY
+from clc.actuation.synthetic_exploration import OwnedBodyExplorationBinding
 from clc.core.markers import OperationMarker
 from clc.core.operations import ContextOperation
-from clc.experience.expsm_representation import SerializedNFPContextV1
+from clc.experience.expsm_representation import (
+    SerializedNFPActionV1, SerializedNFPContextV1, canonical_json,
+)
 from clc.experience.qualified_energy_projection import ENERGY_COORDINATE, StagedEnergyTarget
 from clc.expsm.nfp_operational_retrieval import (
     NFPExpSMRetrievalQuery, NFPExpSMRetrievalStatus,
@@ -43,12 +48,27 @@ class CurrentEnergyRegulation:
 
 
 @dataclass(frozen=True)
+class ConsideredActionSource:
+    """Owner-declared body-interface semantics, not a remembered or available action."""
+
+    identity: str
+    stage_ref: str
+    delivery_event_id: str
+    action: SerializedNFPActionV1
+    sensory_shape: tuple[int, int]
+    declared_commands: tuple[tuple[float, float], ...]
+    source_kind: Literal["owned_body_description"] = field(default="owned_body_description", init=False)
+    native_authority: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(frozen=True)
 class CurrentStageEnergyResult:
     delivery: DeliveryEvent
     regulation: CurrentEnergyRegulation
     candidate_sources: tuple[tuple[str, str], ...]
     assessment: EnergyAlternativeAssessment
     native_authority: Literal[False] = field(default=False, init=False)
+    considered_source: ConsideredActionSource | None = None
 
 
 @dataclass(frozen=True)
@@ -80,7 +100,11 @@ class MaterialEnergyRequest:
 class CurrentStageEnergyAssessment:
     """Prepare considered candidates and assess scoped, qualified graph read views."""
 
-    def __init__(self, session: NativeDeliverySession, *, task_id: str, criterion: str):
+    def __init__(
+        self, session: NativeDeliverySession, *, task_id: str, criterion: str,
+        considered_action: SerializedNFPActionV1 | None = None,
+        body_port: OwnedBodyExplorationBinding | None = None,
+    ):
         if type(session) is not NativeDeliverySession:
             raise TypeError("owned native delivery session required")
         if type(task_id) is not str or not task_id.strip() or criterion != CRITERION:
@@ -98,11 +122,20 @@ class CurrentStageEnergyAssessment:
         self._query = NFPExpSMRetrievalQuery(self._window)
         self._retrieval = self._retrieve()
         context = SerializedNFPContextV1.from_window(self._window)
-        if self._retrieval.status is not NFPExpSMRetrievalStatus.OK or any(
+        if (considered_action is None) != (body_port is None):
+            raise ValueError("considered action and owned body description must be supplied together")
+        allowed = (NFPExpSMRetrievalStatus.OK,)
+        if considered_action is not None:
+            allowed += (NFPExpSMRetrievalStatus.NO_COMPARABLE_RECORDS,)
+        if self._retrieval.status not in allowed or any(
             row.target_core is None or row.target_core.context != context
             for row in self._retrieval.candidates
         ):
             raise ValueError("current exact-context native candidate cohort unavailable")
+        self._body_port = body_port
+        self._considered_source = None
+        if considered_action is not None:
+            self._considered_source = self._describe_considered_action(considered_action)
 
         # Capture native eligibility and order before RND-072 applies its own
         # score-only ENERGY comparison and top-three budget.
@@ -116,8 +149,49 @@ class CurrentStageEnergyAssessment:
             self._retrieval.candidates, experimental_pre_budget_transform=capture,
         )
         self._eligible = tuple(eligible)
-        if not self._eligible or len({row.action for row in self._eligible}) != len(self._eligible):
+        if ((not self._eligible and self._considered_source is None)
+                or len({row.action for row in self._eligible}) != len(self._eligible)):
             raise ValueError("advisory comparison requires distinct native action descriptors")
+
+    @property
+    def considered_source(self) -> ConsideredActionSource | None:
+        """The stage-local, non-authorizing semantic source, if admitted."""
+        if self._considered_source is not None:
+            self._require_current_inputs()
+        return self._considered_source
+
+    def _describe_considered_action(self, action: SerializedNFPActionV1) -> ConsideredActionSource:
+        s, port = self._session, self._body_port
+        self._require_current_stage()
+        if (s._inside_pulse or s._in_flight or s._unresolved or s.time_adapter.blocked
+                or s.delivery._closed or s.fulfillment_owner is not None or s.exploration is not None):
+            raise ValueError("settled advisory-only stage required for independent consideration")
+        if (type(action) is not SerializedNFPActionV1 or action.topology != ACTION_MOTOR_TOPOLOGY.shape
+                or type(port) is not OwnedBodyExplorationBinding
+                or not port.supports(s.components.world, (action.values,))
+                or not port.accepts_context(self._window)):
+            raise ValueError("action must match the current owned body description")
+        # Reuse the established declaration's structural checks even for a
+        # directly constructed binding. No policy, intent or actuator is invoked.
+        if port != OwnedBodyExplorationBinding.bind(
+            s.components.world, sensory_shape=port.sensory_shape, legal_commands=port.legal_commands,
+        ):
+            raise ValueError("invalid owned body description")
+        if any(row.action == action for row in self._retrieval.candidates):
+            raise ValueError("action has applicable retrieved experience; use its distinct retrieval path")
+        stage = s.staged_request_provenance()
+        event = self._delivery.delivery_event_id
+        payload = [stage, event, action.to_json_data(), port.sensory_shape, port.legal_commands]
+        identity = "considered-body:" + sha256(canonical_json(payload).encode()).hexdigest()
+        return ConsideredActionSource(identity, stage, event, action, port.sensory_shape, port.legal_commands)
+
+    def _require_current_inputs(self) -> None:
+        self._require_current_stage()
+        if self._retrieve() != self._retrieval:
+            raise ValueError("native retrieval changed since advisory preparation")
+        source = self._considered_source
+        if source is not None and self._describe_considered_action(source.action) != source:
+            raise ValueError("owned body description changed since advisory preparation")
 
     def _require_current_stage(self) -> None:
         s, window, event = self._session, self._window, self._delivery
@@ -146,9 +220,12 @@ class CurrentStageEnergyAssessment:
         return components.retriever.retrieve(self._query, components.retrieval_config)
 
     def target_for(self, action_id: str) -> StagedEnergyTarget:
-        self._require_current_stage()
-        if self._retrieve() != self._retrieval:
-            raise ValueError("native retrieval changed since advisory preparation")
+        self._require_current_inputs()
+        source = self._considered_source
+        if source is not None and source.identity == action_id:
+            return StagedEnergyTarget(
+                source.stage_ref, source.delivery_event_id, self._window, source.identity, source.action,
+            )
         candidate = next((row for row in self._eligible if row.retrieval_candidate_id == action_id), None)
         if candidate is None:
             raise ValueError("native candidate unavailable at this stage")
@@ -160,6 +237,8 @@ class CurrentStageEnergyAssessment:
     def commit_regulation(self) -> CurrentEnergyRegulation:
         """Run the established body producer, commit, and field projection once."""
         self._require_current_stage()
+        if self._considered_source is not None:
+            self._require_current_inputs()
         if self._signal is None or self._produced is not None:
             return self._regulation()
         manager = self._session.components.context_manager
@@ -248,13 +327,18 @@ class CurrentStageEnergyAssessment:
             )
             for row in self._eligible
         )
+        source = self._considered_source
+        if source is not None:
+            # No matching ExpSM record: baseline and own-action consequence
+            # are unknown. RND-072 may still project the exact qualified POST.
+            candidates += (DiagnosticCandidate(source.identity, source.action, None),)
         result = assess_qualified_energy_alternatives(
             task_id=self._task_id, criterion=self._criterion, target=target, pressure=regulation.pressure,
             candidates=candidates, relationships=relationships,
             alternative_class_complete=alternative_class_complete, observations=observations,
         )
-        self._require_current_stage()
-        if self._regulation() != regulation or self._retrieve() != self._retrieval:
+        self._require_current_inputs()
+        if self._regulation() != regulation:
             raise ValueError("native assessment inputs changed during projection")
         sources = tuple((row.retrieval_candidate_id, row.source_experience_id) for row in self._eligible)
-        return CurrentStageEnergyResult(self._delivery, regulation, sources, result)
+        return CurrentStageEnergyResult(self._delivery, regulation, sources, result, considered_source=source)
