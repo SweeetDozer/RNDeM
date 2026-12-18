@@ -241,6 +241,7 @@ class BoundedNativeDelivery:
 
 @dataclass(frozen=True)
 class _BootstrapRetirement:
+    owner_session: ReferenceType
     session_id: str
     occurrence_id: str
     policy: ReferenceType
@@ -290,6 +291,7 @@ class NativeDeliverySession(NativeHeartSession):
         self._bootstrap_policy = (self.exploration
                                   if type(self.exploration) is SyntheticExplorationPolicy else None)
         self._latest_bootstrap_execution: ReferenceType | None = None
+        self._bootstrap_retirement: _BootstrapRetirement | None = None
         self.ingress = ingress
         self.sample_enabled = sample_enabled
         self._delivered_visual: DeliveryEvent | None = None
@@ -431,11 +433,69 @@ class NativeDeliverySession(NativeHeartSession):
         if isinstance(provenance, str):
             raise ValueError(provenance)
         diagnostic = next(entry for entry in policy.diagnostics if entry.intent is intent)
-        retirement = _BootstrapRetirement(self.session_id, transition.execution_occurrence_id,
+        retirement = _BootstrapRetirement(ref(self), self.session_id, transition.execution_occurrence_id,
                                           ref(policy), ref(execution), ref(diagnostic),
                                           ref(settlement), ref(consequence))
         authorization._retire(retirement)
+        self._bootstrap_retirement = retirement
         return transition.execution_occurrence_id
+
+    def advisory_exploration_eligible(self) -> bool:
+        """Whether exploration ownership permits an advisory-only assessment.
+
+        A retired phase still needs its original live-owner factual proof.
+        This predicate creates no stage, samples no input and grants no authority.
+        """
+        policy = self._bootstrap_policy
+        retired = self._bootstrap_retirement
+        if policy is None:
+            return self.exploration is None and retired is None
+        authorization = policy._installed_authorization
+        if (type(retired) is not _BootstrapRetirement or retired.owner_session() is not self
+                or self.exploration is not policy
+                or authorization is None or policy.authorization is not authorization
+                or authorization._retirement is not retired or retired.policy() is not policy
+                or retired.session_id != self.session_id or policy.session_id != self.session_id
+                or self.delivery.session_id != self.session_id):
+            return False
+
+        manager = self.components.context_manager
+        world = self.components.world
+        if (world is not policy._world_ref() or world is not self.time_adapter.world
+                or self.heart.pause_identity is None or world.current_tick != self.heart.tick
+                or self.heart._inside_step or self.heart._boundary_request is not None
+                or self._inside_pulse or self._in_flight or self._unresolved
+                or manager.pending_causal_transition is not None or manager.current_action_frame is not None
+                or self.time_adapter.blocked or self.time_adapter._open_tick is not None
+                or self.delivery._closed or self.delivery._tick is not None or any(self.delivery.depths)
+                or self.fulfillment_owner is not None or self._fulfillment_staging or self._fulfillment_observing
+                or self.fulfillment_provenance is not None or self._completed_fulfillment
+                or self._staged_observation is not None or self._staged_event is not None
+                or self._staged_request is not None or self._operational_grant_owner is not None
+                or policy._awaiting is not None or policy._blocked
+                or policy.diagnostic_recovery_failed or policy.diagnostic_projection_failed):
+            return False
+
+        settlement = retired.settlement()
+        execution = retired.execution()
+        consequence = retired.consequence()
+        if (settlement is None or settlement.recent is None or execution is None or consequence is None
+                or settlement.tick >= self.heart.tick or settlement.recent.execution_occurrence_id != retired.occurrence_id
+                or self._latest_bootstrap_execution is None or self._latest_bootstrap_execution() is not execution
+                or not any(trace.stage == 'causal_observed' and trace.event is consequence
+                           and trace.detail == settlement.recent.transition_id for trace in self.delivery.journal)):
+            return False
+
+        from clc.experience.bounded_native_acquisition import BoundedNativeFactualHandoff
+        validation = BoundedNativeFactualHandoff(self)
+        transition = settlement.recent
+        if validation._payload_status(transition) is not None:
+            return False
+        events = validation._binding(transition, self)
+        if isinstance(events, str) or events[1] is not consequence:
+            return False
+        provenance = validation._exploratory_binding(execution, transition, self)
+        return provenance is not None and not isinstance(provenance, str)
 
     def stage_fulfillment_continuation(self, acquisition, handoff):
         """One explicit same-session continuation, with no action or time advance.

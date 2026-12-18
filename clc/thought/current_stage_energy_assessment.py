@@ -163,7 +163,8 @@ class CurrentStageEnergyAssessment:
         s, port = self._session, self._body_port
         self._require_current_stage()
         if (s._inside_pulse or s._in_flight or s._unresolved or s.time_adapter.blocked
-                or s.delivery._closed or s.fulfillment_owner is not None or s.exploration is not None):
+                or s.delivery._closed or s.fulfillment_owner is not None
+                or not s.advisory_exploration_eligible()):
             raise ValueError("settled advisory-only stage required for independent consideration")
         if (type(action) is not SerializedNFPActionV1 or action.topology != ACTION_MOTOR_TOPOLOGY.shape
                 or type(port) is not OwnedBodyExplorationBinding
