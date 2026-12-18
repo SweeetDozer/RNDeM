@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+from typing import ClassVar
 from uuid import UUID, uuid4
 import weakref
 
@@ -46,10 +47,21 @@ class SyntheticExplorationAuthorization:
     test_owner_id: str
     authorization_id: str
     configuration_id: str
+    _retirement: ClassVar[object | None] = None
 
     def __post_init__(self):
         for value in (self.test_owner_id, self.authorization_id, self.configuration_id):
             _identity(value)
+
+    @property
+    def retired(self):
+        return self._retirement is not None
+
+    def _retire(self, evidence):
+        """Commit the delivery owner's validated settlement exactly once."""
+        if self.retired:
+            raise ValueError('bootstrap authorization already retired')
+        object.__setattr__(self, '_retirement', evidence)
 
 
 @dataclass(frozen=True)
@@ -189,6 +201,8 @@ class SyntheticExplorationPolicy:
         _identity(session_id)
         if authorization is not None and authorization.configuration_id != config.configuration_id:
             raise ValueError('authorization configuration mismatch')
+        if authorization is not None and authorization.retired:
+            raise ValueError('retired bootstrap authorization cannot be installed')
         from scenarios.support.synthetic_closed_loop_visual_world import SyntheticClosedLoopVisualWorld
         if body_port is not None and (not isinstance(body_port, OwnedBodyExplorationBinding)
                                      or not body_port.supports(world, config.commands)):
@@ -200,6 +214,7 @@ class SyntheticExplorationPolicy:
         self._context_ref = None
         self.config = config
         self.authorization = authorization
+        self._installed_authorization = authorization
         self.session_id = session_id
         self._entries: list[ExplorationDiagnostic] = []
         self._awaiting: str | None = None
@@ -213,8 +228,13 @@ class SyntheticExplorationPolicy:
     def diagnostics(self):
         return tuple(self._entries)
 
+    def _authorization_live(self):
+        authorization = self._installed_authorization
+        return (authorization is not None and self.authorization is authorization
+                and not authorization.retired)
+
     def issue(self, context, *, tick, pending, unresolved):
-        if (self.authorization is None or self._blocked or self._awaiting is not None
+        if (not self._authorization_live() or self._blocked or self._awaiting is not None
                 or pending is not None or unresolved
                 or len(self._entries) >= self.config.max_intents
                 or sum(e.admitted for e in self._entries) >= self.config.max_actions):
@@ -237,22 +257,36 @@ class SyntheticExplorationPolicy:
         self._entries.append(ExplorationDiagnostic(intent))
         return intent
 
-    def admit(self, intent, context, world):
+    def _can_admit(self, intent, context, world):
         from scenarios.support.synthetic_closed_loop_visual_world import SyntheticClosedLoopVisualWorld
+        return (self._authorization_live() and not self._blocked and self._awaiting is None
+                and (isinstance(world, SyntheticClosedLoopVisualWorld) if self._body_port is None
+                     else self._body_port.supports(world, (intent.command,))
+                     and self._body_port.accepts_context(context))
+                and world is self._world_ref()
+                and self._context_ref is not None and context is self._context_ref()
+                and context is not None and context.window_id == intent.context_window_id
+                and context.end_tick == intent.context_tick == world.current_tick
+                and sum(e.admitted for e in self._entries) < self.config.max_actions)
+
+    def _settled_for_retirement(self, world):
+        context = self._context_ref() if self._context_ref is not None else None
+        return (self._authorization_live() and world is self._world_ref()
+                and not self._blocked and self._awaiting is None
+                and not self.diagnostic_recovery_failed and not self.diagnostic_projection_failed
+                and not any(entry.uncertain or entry.outcome in ('admitted', 'guarded', 'applying')
+                            or (entry.outcome == 'issued' and self._can_admit(entry.intent, context, world))
+                            for entry in self._entries))
+
+    def admit(self, intent, context, world):
         # Exact issued object: copied or fabricated intent cannot exercise authority.
+        if not self._authorization_live():
+            return False
         index = next((i for i, e in enumerate(self._entries) if e.intent is intent), None)
         if index is None or self._entries[index].outcome != 'issued':
             return False
         entry = self._entries[index]
-        valid = (not self._blocked and self._awaiting is None and self.authorization is not None
-                 and (isinstance(world, SyntheticClosedLoopVisualWorld) if self._body_port is None
-                      else self._body_port.supports(world, (intent.command,))
-                      and self._body_port.accepts_context(context))
-                 and world is self._world_ref()
-                 and self._context_ref is not None and context is self._context_ref()
-                 and context is not None and context.window_id == intent.context_window_id
-                 and context.end_tick == intent.context_tick == world.current_tick
-                 and sum(e.admitted for e in self._entries) < self.config.max_actions)
+        valid = self._can_admit(intent, context, world)
         self._entries[index] = replace(entry, admitted=valid, denied=not valid,
                                         outcome='admitted' if valid else 'denied')
         return valid

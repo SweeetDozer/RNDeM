@@ -22,7 +22,7 @@ from clc.experience.expsm_native_create import (
     ExpSMCreateStatus, ExpSMRecoveryStatus, NFPExpSMCreateWriter,
     reconcile_expsm_readback_failure,
 )
-from clc.runtime.native_bounded_delivery import DeliveryEvent, NativeDeliverySession, Port
+from clc.runtime.native_bounded_delivery import DeliveryEvent, FactualExecutionPolicyError, NativeDeliverySession, Port
 from clc.context.causal_transition import RecentCausalTransition
 from clc.transduction import VisualFieldSnapshot, VisualFieldTransducer
 
@@ -246,13 +246,19 @@ class _OwnedFactualSourceValidation:
             events.append(e)
         if events[1].port is not Port.CONSEQUENCE or events[1].execution_occurrence_id != t.execution_occurrence_id:
             return 'sensor_occurrence_mismatch'
+        if not s._retired_bootstrap_origin_matches(t, x, after, events[1]):
+            return 'original_bootstrap_origin_mismatch'
         return tuple(events)
 
     def _exploratory_binding(self, execution, transition, session):
         from clc.actuation.synthetic_exploration import ExploratoryIntent, SyntheticExplorationPolicy
         from clc.experience.expsm_representation import SerializedObservedEffectV1
-        intent, policy = execution.exploratory_intent, session.factual_execution_policy(execution)
         if not all(_bounded_identity(v) for v in (session.session_id, session.delivery.VISUAL_SOURCE)):
+            return 'exploratory_authorization_mismatch'
+        intent = execution.exploratory_intent
+        try:
+            policy = session.factual_execution_policy(execution)
+        except FactualExecutionPolicyError:
             return 'exploratory_authorization_mismatch'
         diagnostics = ()
         if policy is not None:

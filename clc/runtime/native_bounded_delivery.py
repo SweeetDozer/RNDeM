@@ -13,7 +13,10 @@ from functools import partial
 import time
 from typing import Callable
 from uuid import uuid4
+from weakref import ReferenceType, ref
 
+from clc.actuation.remembered_action_execution import NFPRememberedActionExecutionResult
+from clc.actuation.synthetic_exploration import ExploratoryIntent, SyntheticExplorationPolicy
 from clc.patterns import NFPFrame
 from clc.runtime.heart import HeartState
 from clc.runtime.native_heart_session import NativeHeartComponents, NativeHeartSession, NativeHeartTick
@@ -25,6 +28,10 @@ class Port(str, Enum):
     SENSORY = 'sensory'
     CONSEQUENCE = 'execution_consequence'
     CONTROL = 'diagnostics_control'
+
+
+class FactualExecutionPolicyError(ValueError):
+    """Recorded policy provenance is invalid or ambiguous."""
 
 
 class Control(str, Enum):
@@ -232,6 +239,17 @@ class BoundedNativeDelivery:
         self._closed = True
 
 
+@dataclass(frozen=True)
+class _BootstrapRetirement:
+    session_id: str
+    occurrence_id: str
+    policy: ReferenceType
+    execution: ReferenceType
+    diagnostic: ReferenceType
+    settlement: ReferenceType
+    consequence: ReferenceType
+
+
 class NativeDeliverySession(NativeHeartSession):
     """B2 adapter: direct owned-world sampling, optional observer/control ingress.
 
@@ -269,6 +287,9 @@ class NativeDeliverySession(NativeHeartSession):
                          exploration_body_port=exploration_body_port,
                          fulfillment_owner=fulfillment_owner)
         self.delivery = BoundedNativeDelivery(self.session_id, limits)
+        self._bootstrap_policy = (self.exploration
+                                  if type(self.exploration) is SyntheticExplorationPolicy else None)
+        self._latest_bootstrap_execution: ReferenceType | None = None
         self.ingress = ingress
         self.sample_enabled = sample_enabled
         self._delivered_visual: DeliveryEvent | None = None
@@ -288,11 +309,133 @@ class NativeDeliverySession(NativeHeartSession):
         self._continuation_acquisition = None
 
     def factual_execution_policy(self, execution):
-        """Borrow the original policy; retiring an attempt never renews it."""
-        old = self._retired_fulfillment_policy
-        if old is not None and any(d.intent is execution.exploratory_intent for d in old.diagnostics):
-            return old
-        return self.exploration
+        """Resolve a recorded occurrence in its owning policy, including retired policies."""
+        if (type(execution) is not NFPRememberedActionExecutionResult
+                or type(execution.execution_occurrence_id) is not str):
+            return None
+        occurrence = execution.execution_occurrence_id
+        records = [row for row in self.records if row.execution is not None
+                   and row.execution.execution_occurrence_id == occurrence]
+        if len(records) != 1 or records[0].execution is not execution:
+            return None
+
+        active = self.fulfillment_owner._policy if self.fulfillment_owner is not None else None
+        policies = (self._bootstrap_policy, self._retired_fulfillment_policy,
+                    active)
+        matches = []
+        for policy in policies:
+            if policy is None or policy.session_id != self.session_id:
+                continue
+            diagnostics = policy.diagnostics
+            if type(diagnostics) is not tuple or len(diagnostics) > 64:
+                raise FactualExecutionPolicyError('factual execution policy diagnostics unavailable')
+            matches.extend((policy, entry) for entry in diagnostics
+                           if isinstance(entry.intent, ExploratoryIntent)
+                           and type(entry.intent.session_id) is str and entry.intent.session_id == self.session_id
+                           and entry.execution_occurrence_id == occurrence)
+        if len(matches) > 1:
+            raise FactualExecutionPolicyError('ambiguous factual execution policy')
+        if not matches:
+            return None
+        policy, diagnostic = matches[0]
+        if execution.exploratory_intent is not None and diagnostic.intent is not execution.exploratory_intent:
+            return None
+        if policy is self._bootstrap_policy:
+            authorization = policy._installed_authorization
+            if authorization is None or policy.authorization is not authorization:
+                raise FactualExecutionPolicyError('original bootstrap authorization unavailable')
+            retired = authorization._retirement
+            if retired is not None and retired.session_id == self.session_id and retired.occurrence_id == occurrence:
+                if (retired.policy() is not policy or retired.execution() is not execution
+                        or retired.diagnostic() is not diagnostic):
+                    raise FactualExecutionPolicyError('original retired bootstrap policy provenance unavailable')
+        return policy
+
+    def _retired_bootstrap_origin_matches(self, transition, execution, record, event):
+        policy = self._bootstrap_policy
+        authorization = policy._installed_authorization if policy is not None else None
+        retired = authorization._retirement if authorization is not None else None
+        if (retired is None or retired.session_id != self.session_id
+                or retired.occurrence_id != transition.execution_occurrence_id):
+            return True
+        return (retired.execution() is execution and retired.settlement() is record
+                and retired.consequence() is event)
+
+    def retire_bootstrap_exploration(self, *, session_id, owner, pause_identity, authorization, execution):
+        """Retire one settled bootstrap phase at the same owner's live pause.
+
+        The caller supplies identity, while native records prove execution and
+        resolution. All operations use the existing serialized owner contract.
+        """
+        from clc.actuation.remembered_action_execution import NFPRememberedActionExecutionStatus as Status
+        from clc.experience.bounded_native_acquisition import BoundedNativeFactualHandoff
+
+        policy = self._bootstrap_policy
+        manager = self.components.context_manager
+        if (type(session_id) is not str or session_id != self.session_id
+                or self.delivery.session_id != self.session_id
+                or owner is not self.components.world or owner is not self.time_adapter.world
+                or policy is None or self.exploration is not policy or policy.session_id != self.session_id
+                or authorization is None or authorization is not policy._installed_authorization
+                or authorization is not policy.authorization):
+            raise ValueError('bootstrap retirement scope mismatch')
+        if authorization.retired:
+            raise ValueError('bootstrap authorization already retired')
+        if (self.heart.state is not HeartState.PAUSED or pause_identity is None
+                or self.heart.pause_identity is not pause_identity or self.heart._inside_step
+                or self.heart._boundary_request is not None or self._inside_pulse or self._in_flight
+                or self._fulfillment_observing or self.fulfillment_owner is not None
+                or self._fulfillment_staging or self._staged_observation is not None
+                or self._unresolved or manager.pending_causal_transition is not None
+                or manager.current_action_frame is not None
+                or self.time_adapter.blocked or self.time_adapter._open_tick is not None
+                or owner.current_tick != self.heart.tick or self.delivery._closed
+                or self.delivery._tick is not None or any(self.delivery.depths)
+                or not self.records or not policy._settled_for_retirement(owner)):
+            raise ValueError('settled bootstrap retirement boundary unavailable')
+
+        settlement = self.records[-1]
+        transition = settlement.recent
+        if (transition is None or settlement.tick + 1 != self.heart.tick
+                or settlement.advancement != 'idle' or settlement.execution is not None
+                or settlement.expired is not None
+                or manager.current_external_sensory_window is not settlement.observation):
+            raise ValueError('original bootstrap consequence has not settled')
+        if (execution is None or self._latest_bootstrap_execution is None
+                or self._latest_bootstrap_execution() is not execution
+                or self.factual_execution_policy(execution) is not policy):
+            raise ValueError('original bootstrap execution unavailable')
+        receipt = policy.execution_receipt
+        intent = execution.exploratory_intent
+        if (intent is None or receipt is None or receipt.intent_id != intent.intent_id
+                or receipt.execution_occurrence_id != transition.execution_occurrence_id
+                or execution.execution_occurrence_id != transition.execution_occurrence_id
+                or not (receipt.guard_passed and receipt.apply_entry and receipt.apply_returned
+                        and receipt.pending_registered and execution.guard_passed)
+                or receipt.result_status != Status.ACTION_EXECUTED_OBSERVATION_PENDING.value):
+            raise ValueError('bootstrap apply is unconfirmed')
+
+        validation = BoundedNativeFactualHandoff(self)
+        status = validation._payload_status(transition)
+        if status is not None:
+            raise ValueError(status)
+        events = validation._binding(transition, self)
+        if isinstance(events, str):
+            raise ValueError(events)
+        consequence = events[1]
+        if (consequence is not self._delivered_visual
+                or not any(trace.stage == 'causal_observed' and trace.event is consequence
+                           and trace.detail == transition.transition_id for trace in self.delivery.journal)):
+            raise ValueError('original bootstrap consequence delivery unavailable')
+        provenance = validation._exploratory_binding(execution, transition, self)
+        if isinstance(provenance, str):
+            raise ValueError(provenance)
+        diagnostic = next(entry for entry in policy.diagnostics if entry.intent is intent)
+        retirement = _BootstrapRetirement(self.session_id, transition.execution_occurrence_id,
+                                          ref(policy), ref(execution), ref(diagnostic),
+                                          ref(settlement), ref(consequence))
+        authorization._retire(retirement)
+        return transition.execution_occurrence_id
 
     def stage_fulfillment_continuation(self, acquisition, handoff):
         """One explicit same-session continuation, with no action or time advance.
@@ -666,6 +809,9 @@ class NativeDeliverySession(NativeHeartSession):
             event = self._delivered_visual
             if event is not None and self.records and self.records[-1].tick == tick:
                 record = self.records[-1]
+                if (self._bootstrap_policy is not None and self.exploration is self._bootstrap_policy
+                        and record.execution is not None and record.execution.exploratory_intent is not None):
+                    self._latest_bootstrap_execution = ref(record.execution)
                 if record.observation is not None:
                     self.delivery._trace(event, 'native_admitted', record.observation.window_id)
                     if record.recent is not None:
