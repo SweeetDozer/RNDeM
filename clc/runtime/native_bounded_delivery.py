@@ -267,7 +267,10 @@ class NativeDeliverySession(NativeHeartSession):
                  sample_enabled: Callable[[int], bool] | None = None,
                  initial_tick: int = 0, exploration_config=None,
                  exploration_authorization=None, exploration_body_port=None,
-                 fulfillment_owner=None, fulfillment_staging=False, fulfillment_occurrences=1):
+                 fulfillment_owner=None, fulfillment_staging=False, fulfillment_occurrences=1,
+                 target_validation_issuer=None):
+        if target_validation_issuer is not None and type(target_validation_issuer) is not object:
+            raise TypeError('independent target issuer capability required')
         if type(fulfillment_occurrences) is not int or fulfillment_occurrences not in (1, 2):
             raise ValueError('one or two bounded fulfillment occurrences required')
         if fulfillment_occurrences == 2 and (not fulfillment_staging or max_ticks < 4 or limits.journal_capacity < 16):
@@ -309,6 +312,16 @@ class NativeDeliverySession(NativeHeartSession):
         self._completed_fulfillment = ()
         self._retired_fulfillment_policy = None
         self._continuation_acquisition = None
+        self._target_validation = None
+        if target_validation_issuer is not None:
+            from clc.runtime.protected_target_handoff import ProtectedTargetAdmission
+            self._target_validation = ProtectedTargetAdmission(self, target_validation_issuer)
+
+    @property
+    def target_validation(self):
+        """Independently provisioned admission boundary in the validation domain."""
+        target = self._target_validation
+        return target if target is not None and target._session() is self else None
 
     def factual_execution_policy(self, execution):
         """Resolve a recorded occurrence in its owning policy, including retired policies."""
@@ -858,6 +871,8 @@ class NativeDeliverySession(NativeHeartSession):
                     # Preserve the undelivered slot for close() diagnostics.
                     return None
             self._delivered_visual = d._dispatch(self)
+            if self._target_validation is not None:
+                self._target_validation._offer_visual(self, self._delivered_visual)
             return self._delivered_visual.payload if self._delivered_visual is not None else None
         finally:
             d._end()
@@ -896,12 +911,16 @@ class NativeDeliverySession(NativeHeartSession):
                 if self._staged_energy_state == 'registered':
                     state = 'expired' if time.monotonic() >= self._staged_request.expires_at else 'invalidated'
                     self._end_staged_energy_request(state)
+                if self._target_validation is not None:
+                    self._target_validation._end_pause()
                 self.delivery.close()
         return result
 
     def resume(self):
         if self._fulfillment_staging or self.fulfillment_provenance is not None:
             raise ValueError('fulfillment observation boundary is terminal')
+        if self._target_validation is not None:
+            self._target_validation._end_pause()
         return super().resume()
 
     def step(self):
